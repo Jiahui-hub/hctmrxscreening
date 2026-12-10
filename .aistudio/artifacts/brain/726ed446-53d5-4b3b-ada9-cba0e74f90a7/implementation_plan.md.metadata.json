@@ -1,0 +1,6 @@
+{
+  "summary": "Revised implementation plan combining free browser-first PDF/OCR extraction, editable scan fallback, Vercel ESM fix, and multi-prescription splitting plus formulary/quantity false-positive fixes.",
+  "updatedAt": "2026-12-06T02:42:39.445156613Z",
+  "requestFeedback": true,
+  "userFacing": true
+}

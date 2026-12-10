@@ -1,0 +1,6 @@
+{
+  "name": "Medication Screening Assistant",
+  "description": "Automated prescription screening with structured min/max dose references, 4-outcome classification (Normal, Unusual, Known Error Pattern, Unable to Interpret), analytics dashboard, and Apps Script exporter.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
