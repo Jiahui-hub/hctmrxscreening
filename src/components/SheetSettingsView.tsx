@@ -21,7 +21,7 @@ import {
   SheetSyncState,
 } from '../types';
 import { APPS_SCRIPT_SOURCE_CODE } from '../data/appsScriptTemplate';
-import { validateWebAppUrl } from '../utils/sheetBridge';
+import { LOCKED_WEB_APP_URL, validateWebAppUrl } from '../utils/sheetBridge';
 
 interface SheetSettingsViewProps {
   config: SheetConnectionConfig;
@@ -36,11 +36,13 @@ interface SheetSettingsViewProps {
 const FORMULARY_FIELDS: { key: keyof FormularyColumnMapping; label: string; required?: boolean }[] = [
   { key: 'drugName', label: 'Drug Name', required: true },
   { key: 'minDose', label: 'Min Dose' },
-  { key: 'maxDose', label: 'Max Dose' },
+  { key: 'maxDose', label: 'Max Dose (Single / Range)' },
+  { key: 'maxDailyDose', label: 'Max Daily Dose (per day)' },
   { key: 'doseUnit', label: 'Dose Unit' },
   { key: 'doseType', label: 'Dose Type (single / daily)' },
   { key: 'allowedFrequencies', label: 'Allowed Frequencies' },
   { key: 'maxDurationDays', label: 'Max Duration (Days)' },
+  { key: 'commonDose', label: 'Common Dose' },
   { key: 'category', label: 'Category' },
   { key: 'indication', label: 'Indication' },
   { key: 'notes', label: 'Clinical Notes' },
@@ -176,23 +178,33 @@ export const SheetSettingsView: React.FC<SheetSettingsViewProps> = ({
 
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
           <div>
-            <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-              Apps Script Web App URL (Required for Live Sync)
-            </label>
+            <div className="flex items-center justify-between mb-1.5">
+              <label className="block text-xs font-semibold text-slate-700">
+                Apps Script Web App URL (Fixed / Permanent Sync)
+              </label>
+              {Boolean(LOCKED_WEB_APP_URL) && (
+                <span className="text-[11px] font-mono text-emerald-700 font-semibold">
+                  Locked via VITE_SHEET_WEBAPP_URL
+                </span>
+              )}
+            </div>
             <input
               type="url"
               value={config.webAppUrl}
+              readOnly={Boolean(LOCKED_WEB_APP_URL)}
               onChange={(e) =>
                 setConfig((prev) => ({ ...prev, webAppUrl: e.target.value }))
               }
               placeholder="https://script.google.com/macros/s/AKfycb.../exec"
-              className="w-full px-3.5 py-2 text-xs font-mono bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900"
+              className="w-full px-3.5 py-2 text-xs font-mono bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900 read-only:bg-slate-50 read-only:text-slate-600"
             />
             {webAppValidationError ? (
               <p className="text-xs text-rose-600 mt-1.5">{webAppValidationError}</p>
             ) : (
               <p className="text-xs text-slate-500 mt-1.5">
-                Deploy your sheet&apos;s Apps Script as a Web App (&ldquo;Anyone&rdquo;) and paste the <code className="font-mono">/exec</code> URL here.
+                {LOCKED_WEB_APP_URL
+                  ? 'Permanently locked for all users via Vercel environment variable VITE_SHEET_WEBAPP_URL.'
+                  : 'Paste your /exec Web App URL once here (or set VITE_SHEET_WEBAPP_URL in Vercel so staff never need to enter it).'}
               </p>
             )}
           </div>
@@ -211,15 +223,15 @@ export const SheetSettingsView: React.FC<SheetSettingsViewProps> = ({
               className="w-full px-3.5 py-2 text-xs font-mono bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900"
             />
             <p className="text-xs text-slate-500 mt-1.5">
-              Saved locally so you can jump straight to your spreadsheet from the header.
+              Saved locally so admins can jump straight to the spreadsheet.
             </p>
           </div>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           <div>
             <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-              Database Tab Name
+              Formulary Tab
             </label>
             <input
               type="text"
@@ -227,14 +239,14 @@ export const SheetSettingsView: React.FC<SheetSettingsViewProps> = ({
               onChange={(e) =>
                 setConfig((prev) => ({ ...prev, databaseTabName: e.target.value }))
               }
-              placeholder="database"
+              placeholder="hctm formulary"
               className="w-full px-3.5 py-2 text-xs bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900"
             />
           </div>
 
           <div>
             <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-              Medication Error Tab Name
+              Common Errors Tab
             </label>
             <input
               type="text"
@@ -242,22 +254,37 @@ export const SheetSettingsView: React.FC<SheetSettingsViewProps> = ({
               onChange={(e) =>
                 setConfig((prev) => ({ ...prev, errorsTabName: e.target.value }))
               }
-              placeholder="medication error"
+              placeholder="common errors"
               className="w-full px-3.5 py-2 text-xs bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900"
             />
           </div>
 
           <div>
             <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-              Exceptions Tab Name (Optional)
+              Screening Rules Tab
             </label>
             <input
               type="text"
-              value={config.exceptionsTabName}
+              value={config.screeningRulesTabName}
               onChange={(e) =>
-                setConfig((prev) => ({ ...prev, exceptionsTabName: e.target.value }))
+                setConfig((prev) => ({ ...prev, screeningRulesTabName: e.target.value }))
               }
-              placeholder="Reviewed Exceptions"
+              placeholder="screening rules"
+              className="w-full px-3.5 py-2 text-xs bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+              Medication Errors Log Tab
+            </label>
+            <input
+              type="text"
+              value={config.loggedErrorsTabName}
+              onChange={(e) =>
+                setConfig((prev) => ({ ...prev, loggedErrorsTabName: e.target.value }))
+              }
+              placeholder="medication errors"
               className="w-full px-3.5 py-2 text-xs bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900"
             />
           </div>
@@ -323,11 +350,19 @@ export const SheetSettingsView: React.FC<SheetSettingsViewProps> = ({
             </div>
             <div className="text-emerald-900 flex flex-wrap gap-x-4 gap-y-1">
               <span className="tabular-nums">
-                Database rows loaded: <strong>{formularyPreview.length}</strong> (raw: {syncState.rawDatabaseRows.length})
+                Formulary: <strong>{formularyPreview.length}</strong>
               </span>
               <span>·</span>
               <span className="tabular-nums">
-                Medication Error rules loaded: <strong>{errorsPreview.length}</strong> (raw: {syncState.rawErrorRows.length})
+                Common Errors: <strong>{errorsPreview.length}</strong>
+              </span>
+              <span>·</span>
+              <span className="tabular-nums">
+                Screening Rules: <strong>{syncState.screeningRulesCount ?? 0}</strong>
+              </span>
+              <span>·</span>
+              <span className="tabular-nums">
+                Logged Errors History: <strong>{syncState.loggedErrorsCount ?? 0}</strong>
               </span>
             </div>
             {syncState.availableTabs.length > 0 && (

@@ -17,7 +17,9 @@ import {
 } from 'lucide-react';
 import {
   AppTab,
+  DrugClassTag,
   FormularyReference,
+  JiaDraftRule,
   KnownErrorRule,
   ScreenedPrescriptionResult,
   ScreeningOutcomeType,
@@ -28,6 +30,7 @@ import {
   screenBatchPrescriptions,
   splitPrescriptionBlocks,
   parseMedicationLines,
+  shortenDrugDisplayName,
 } from '../utils/screeningEngine';
 import {
   extractDocumentInBrowser,
@@ -36,12 +39,37 @@ import {
 import { SAMPLE_PRESCRIPTION_TEXTS } from '../data/initialData';
 import { exportScreeningResultsToExcel } from '../utils/excelExporter';
 
+const CLASS_BADGE_STYLES: Record<DrugClassTag, { label: string; classes: string; dot: string }> = {
+  Extemp: {
+    label: 'Blue · Extemp',
+    classes: 'text-blue-800 bg-blue-50 border-blue-200',
+    dot: 'bg-blue-600',
+  },
+  Floorstock: {
+    label: 'Red · Floorstock',
+    classes: 'text-rose-800 bg-rose-50 border-rose-200',
+    dot: 'bg-rose-600',
+  },
+  CDR: {
+    label: 'Grey · CDR',
+    classes: 'text-slate-700 bg-slate-100 border-slate-300',
+    dot: 'bg-slate-500',
+  },
+  DDA: {
+    label: 'Yellow · DDA',
+    classes: 'text-amber-900 bg-amber-50 border-amber-300',
+    dot: 'bg-amber-500',
+  },
+};
+
 interface ScreeningDashboardProps {
   formulary: FormularyReference[];
   knownErrors: KnownErrorRule[];
+  jiaDraftRules: JiaDraftRule[];
   exceptions: ReviewedException[];
   results: ScreenedPrescriptionResult[];
   setResults: React.Dispatch<React.SetStateAction<ScreenedPrescriptionResult[]>>;
+  onResultsScreened?: (newResults: ScreenedPrescriptionResult[]) => void;
   onAddException: (exception: Omit<ReviewedException, 'id' | 'dateAdded'>) => void;
   onNavigateToTab: (tab: AppTab) => void;
   syncState: SheetSyncState;
@@ -52,9 +80,11 @@ interface ScreeningDashboardProps {
 export const ScreeningDashboard: React.FC<ScreeningDashboardProps> = ({
   formulary,
   knownErrors,
+  jiaDraftRules,
   exceptions,
   results,
   setResults,
+  onResultsScreened,
   onAddException,
   onNavigateToTab,
   syncState,
@@ -91,6 +121,7 @@ export const ScreeningDashboard: React.FC<ScreeningDashboardProps> = ({
   const recordScreenedResults = (newResults: ScreenedPrescriptionResult[]) => {
     if (newResults.length === 0) return;
     setResults((prev) => [...newResults, ...prev]);
+    onResultsScreened?.(newResults);
 
     const totalItems = newResults.reduce((acc, r) => acc + r.items.length, 0);
     const totalIssues = newResults.reduce(
@@ -114,7 +145,13 @@ export const ScreeningDashboard: React.FC<ScreeningDashboardProps> = ({
 
   const handleRunScreening = () => {
     if (!rawText.trim()) return;
-    const batch = screenBatchPrescriptions(rawText, formulary, knownErrors, exceptions);
+    const batch = screenBatchPrescriptions(
+      rawText,
+      formulary,
+      knownErrors,
+      exceptions,
+      jiaDraftRules
+    );
     recordScreenedResults(batch);
   };
 
@@ -216,9 +253,13 @@ Disediakan : ${durationVal} Hari ${dispensed} ${m.doseUnit || 'BIJI'}`;
 `;
 
     setRawText(formattedText);
-    const batch = screenBatchPrescriptions(formattedText, formulary, knownErrors, exceptions).map(
-      (res) => ({ ...res, sourceFile: file.name })
-    );
+    const batch = screenBatchPrescriptions(
+      formattedText,
+      formulary,
+      knownErrors,
+      exceptions,
+      jiaDraftRules
+    ).map((res) => ({ ...res, sourceFile: file.name }));
     recordScreenedResults(batch);
   };
 
@@ -248,9 +289,13 @@ Disediakan : ${durationVal} Hari ${dispensed} ${m.doseUnit || 'BIJI'}`;
           });
           return;
         }
-        const batch = screenBatchPrescriptions(text, formulary, knownErrors, exceptions).map(
-          (res) => ({ ...res, sourceFile: file.name })
-        );
+        const batch = screenBatchPrescriptions(
+          text,
+          formulary,
+          knownErrors,
+          exceptions,
+          jiaDraftRules
+        ).map((res) => ({ ...res, sourceFile: file.name }));
         recordScreenedResults(batch);
       } catch (err: any) {
         setOcrError(err?.message || 'Unable to read text prescription file.');
@@ -309,7 +354,8 @@ Disediakan : ${durationVal} Hari ${dispensed} ${m.doseUnit || 'BIJI'}`;
         extractedText,
         formulary,
         knownErrors,
-        exceptions
+        exceptions,
+        jiaDraftRules
       ).map((res) => ({ ...res, sourceFile: file.name }));
       recordScreenedResults(batch);
     } catch (err: any) {
@@ -324,9 +370,13 @@ Disediakan : ${durationVal} Hari ${dispensed} ${m.doseUnit || 'BIJI'}`;
     if (!pendingManualReview || !pendingManualReview.text.trim()) return;
     const edited = pendingManualReview.text;
     setRawText(edited);
-    const batch = screenBatchPrescriptions(edited, formulary, knownErrors, exceptions).map(
-      (res) => ({ ...res, sourceFile: pendingManualReview.filename })
-    );
+    const batch = screenBatchPrescriptions(
+      edited,
+      formulary,
+      knownErrors,
+      exceptions,
+      jiaDraftRules
+    ).map((res) => ({ ...res, sourceFile: pendingManualReview.filename }));
     const totalMeds = batch.reduce((acc, r) => acc + r.items.length, 0);
     if (totalMeds === 0) {
       setPendingManualReview({
@@ -554,7 +604,13 @@ Disediakan : 30 Hari 30 BIJI`;
             <span aria-hidden="true">·</span>
             <span className="tabular-nums">{formulary.length} formulary drugs</span>
             <span aria-hidden="true">·</span>
-            <span className="tabular-nums">{knownErrors.length} error rules</span>
+            <span className="tabular-nums">{knownErrors.length} common errors</span>
+            {jiaDraftRules.length > 0 && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="tabular-nums">{jiaDraftRules.length} screening rules</span>
+              </>
+            )}
             {syncState.lastSyncedAt && (
               <>
                 <span aria-hidden="true">·</span>
@@ -567,7 +623,7 @@ Disediakan : 30 Hari 30 BIJI`;
         </div>
 
         <div className="flex items-center gap-2.5 shrink-0">
-          {hasWebAppUrl ? (
+          {hasWebAppUrl && (
             <button
               type="button"
               onClick={onSyncNow}
@@ -578,15 +634,6 @@ Disediakan : 30 Hari 30 BIJI`;
                 className={`w-3.5 h-3.5 ${syncState.status === 'syncing' ? 'animate-spin' : ''}`}
               />
               <span>{syncState.status === 'syncing' ? 'Syncing...' : 'Sync Sheet'}</span>
-            </button>
-          ) : (
-            <button
-              type="button"
-              onClick={() => onNavigateToTab('settings')}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
-            >
-              <SlidersHorizontal className="w-3.5 h-3.5" />
-              <span>Link Google Sheet</span>
             </button>
           )}
 
@@ -1048,6 +1095,12 @@ Disediakan : 30 Hari 30 BIJI`;
                     const isExpanded = expandedItemId === `${result.id}-${originalIdx}`;
                     const isNormalDimmed =
                       filterOutcome === 'ISSUES' && itemResult.outcome === 'NORMAL';
+                    const classMeta = itemResult.drugClass
+                      ? CLASS_BADGE_STYLES[itemResult.drugClass]
+                      : null;
+                    const activeDecision =
+                      itemResult.pharmacistDecision ||
+                      (itemResult.outcome === 'NORMAL' ? '—' : 'Pending');
 
                     return (
                       <div
@@ -1058,15 +1111,23 @@ Disediakan : 30 Hari 30 BIJI`;
                             : 'hover:bg-slate-50/70'
                         }`}
                       >
-                        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-                          <div className="space-y-1 flex-1 min-w-0">
+                        <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-3">
+                          <div className="space-y-1.5 flex-1 min-w-0">
                             <div className="flex flex-wrap items-center gap-2">
                               <span className="font-mono text-xs text-slate-400 tabular-nums">
                                 {String(itemResult.item.itemNo || originalIdx + 1).padStart(2, '0')}.
                               </span>
                               <h4 className="font-semibold text-sm text-slate-900">
-                                {itemResult.item.drugName}
+                                {shortenDrugDisplayName(itemResult.item.drugName)}
                               </h4>
+                              {classMeta && (
+                                <span
+                                  className={`inline-flex items-center gap-1.5 px-2 py-0.5 text-[11px] font-semibold rounded border whitespace-nowrap ${classMeta.classes}`}
+                                >
+                                  <span className={`w-1.5 h-1.5 rounded-full ${classMeta.dot}`} />
+                                  <span>{classMeta.label}</span>
+                                </span>
+                              )}
                               {itemResult.item.kategori && (
                                 <span className="text-xs text-slate-500">
                                   · Cat {itemResult.item.kategori}
@@ -1076,7 +1137,10 @@ Disediakan : 30 Hari 30 BIJI`;
 
                             <div className="text-xs font-mono text-slate-600 pl-6 flex flex-wrap gap-x-3 gap-y-1 tabular-nums">
                               <span>
-                                Dose: <strong className="text-slate-900">{itemResult.item.doseValue} {itemResult.item.doseUnit}</strong>
+                                Dose:{' '}
+                                <strong className="text-slate-900">
+                                  {itemResult.item.doseValue} {itemResult.item.doseUnit}
+                                </strong>
                                 {itemResult.item.doseMg !== null ? ` (${itemResult.item.doseMg} mg)` : ''}
                               </span>
                               <span aria-hidden="true">·</span>
@@ -1085,120 +1149,165 @@ Disediakan : 30 Hari 30 BIJI`;
                               </span>
                               <span aria-hidden="true">·</span>
                               <span>
-                                Duration: <strong className="text-slate-900">{itemResult.item.durationValue} {itemResult.item.durationUnit}</strong>
+                                Duration:{' '}
+                                <strong className="text-slate-900">
+                                  {itemResult.item.durationValue} {itemResult.item.durationUnit}
+                                </strong>
                               </span>
                               {itemResult.item.dispensedQty !== null && (
                                 <>
                                   <span aria-hidden="true">·</span>
                                   <span>
-                                    Dispensed: <strong className="text-slate-900">{itemResult.item.dispensedQty}</strong>
+                                    Dispensed:{' '}
+                                    <strong className="text-slate-900">
+                                      {itemResult.item.dispensedQty}
+                                    </strong>
                                   </span>
                                 </>
                               )}
                             </div>
+
+                            {/* Inline Error + HCTM Common Dose Callout (Always visible for flagged items) */}
+                            {itemResult.outcome !== 'NORMAL' && (
+                              <div className="ml-6 mt-2 bg-slate-50 border border-slate-200 rounded-lg px-3 py-2.5 space-y-1.5 text-xs">
+                                {itemResult.findings.map((finding, fIdx) => (
+                                  <div key={fIdx} className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                                    <span className="font-semibold text-rose-700 whitespace-nowrap">
+                                      {finding.jenisKesalahan}:
+                                    </span>
+                                    <span className="text-slate-800">{finding.keterangan}</span>
+                                  </div>
+                                ))}
+
+                                {itemResult.commonDoseSummary ? (
+                                  <div className="pt-1.5 border-t border-slate-200/80 flex flex-wrap items-center gap-2 text-slate-700">
+                                    <span className="font-semibold text-slate-900">
+                                      HCTM Common Dose:
+                                    </span>
+                                    <span className="font-mono tabular-nums text-emerald-800 font-medium">
+                                      {itemResult.commonDoseSummary}
+                                    </span>
+                                    {itemResult.matchedReference?.drugName && (
+                                      <span className="text-slate-400">
+                                        ({shortenDrugDisplayName(itemResult.matchedReference.drugName)})
+                                      </span>
+                                    )}
+                                  </div>
+                                ) : (
+                                  <div className="pt-1 border-t border-slate-200/80 text-slate-500">
+                                    HCTM Common Dose: Not specified in <code className="font-mono">hctm formulary</code>
+                                  </div>
+                                )}
+                              </div>
+                            )}
                           </div>
 
-                          <div className="flex flex-wrap items-center gap-3 shrink-0">
+                          <div className="flex flex-wrap items-center gap-2 shrink-0 pl-6 lg:pl-0">
                             {renderOutcomeStatus(itemResult.outcome)}
 
-                            <select
-                              aria-label={`Pharmacist decision for ${itemResult.item.drugName}`}
-                              value={
-                                itemResult.pharmacistDecision ||
-                                (itemResult.outcome === 'NORMAL' ? '—' : 'Pending')
-                              }
-                              onChange={(e) =>
-                                handleUpdatePharmacistDecision(result.id, originalIdx, e.target.value)
-                              }
-                              className="text-xs font-medium px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 focus:outline-none focus:ring-2 focus:ring-slate-900"
-                            >
-                              <option value="—">No action needed</option>
-                              <option value="Confirmed">Confirmed Error</option>
-                              <option value="Accepted">Accepted Intentional</option>
-                              <option value="Modified">Modified Dose</option>
-                              <option value="Rejected">Rejected</option>
-                              <option value="Pending">Pending Review</option>
-                            </select>
+                            {itemResult.outcome !== 'NORMAL' && (
+                              <div className="inline-flex items-center rounded-lg border border-slate-200 bg-white overflow-hidden">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleUpdatePharmacistDecision(result.id, originalIdx, 'Confirmed')
+                                  }
+                                  className={`px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                                    activeDecision === 'Confirmed'
+                                      ? 'bg-rose-600 text-white'
+                                      : 'text-slate-700 hover:bg-slate-50'
+                                  }`}
+                                >
+                                  Confirm
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleUpdatePharmacistDecision(result.id, originalIdx, 'Accepted')
+                                  }
+                                  className={`px-2.5 py-1 text-xs font-medium border-l border-slate-200 transition-colors whitespace-nowrap cursor-pointer ${
+                                    activeDecision === 'Accepted'
+                                      ? 'bg-emerald-600 text-white'
+                                      : 'text-slate-700 hover:bg-slate-50'
+                                  }`}
+                                >
+                                  Accept
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const firstJenis =
+                                      itemResult.findings[0]?.jenisKesalahan || 'Any';
+                                    onAddException({
+                                      scope: 'This Patient Only',
+                                      rn: result.patient.rn,
+                                      drugKeyword: itemResult.item.drugName.split(' ')[0],
+                                      jenisKesalahan: firstJenis,
+                                      reason: `Marked intentional on ${new Date().toLocaleDateString()}`,
+                                    });
+                                    handleUpdatePharmacistDecision(result.id, originalIdx, 'Accepted');
+                                  }}
+                                  className="px-2.5 py-1 text-xs font-medium border-l border-slate-200 text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap cursor-pointer"
+                                  title="Add to Reviewed Exceptions for this patient"
+                                >
+                                  Exception
+                                </button>
+                              </div>
+                            )}
 
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setExpandedItemId(isExpanded ? null : `${result.id}-${originalIdx}`)
-                              }
-                              className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 hover:text-slate-900 px-2.5 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-100 transition-colors cursor-pointer"
-                            >
-                              <span>Rationale</span>
-                              {isExpanded ? (
-                                <ChevronUp className="w-3.5 h-3.5" />
-                              ) : (
-                                <ChevronDown className="w-3.5 h-3.5" />
-                              )}
-                            </button>
+                            {(itemResult.matchedReference || itemResult.findings.length > 0) && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setExpandedItemId(isExpanded ? null : `${result.id}-${originalIdx}`)
+                                }
+                                className="inline-flex items-center gap-1 text-xs font-medium text-slate-500 hover:text-slate-900 px-2 py-1 rounded-lg hover:bg-slate-100 transition-colors cursor-pointer"
+                              >
+                                <span>Details</span>
+                                {isExpanded ? (
+                                  <ChevronUp className="w-3.5 h-3.5" />
+                                ) : (
+                                  <ChevronDown className="w-3.5 h-3.5" />
+                                )}
+                              </button>
+                            )}
                           </div>
                         </div>
 
                         {isExpanded && (
-                          <div className="mt-3 pt-3 border-t border-slate-100 pl-6 space-y-2.5">
+                          <div className="mt-3 pt-3 border-t border-slate-100 pl-6 space-y-2 text-xs">
                             {itemResult.matchedReference ? (
-                              <div className="text-xs text-slate-700 bg-slate-50 border border-slate-200 rounded-lg p-3">
+                              <div className="text-slate-700 bg-slate-50 border border-slate-200 rounded-lg p-3">
                                 <span className="font-semibold text-slate-900">
-                                  Formulary match: {itemResult.matchedReference.drugName}
+                                  HCTM Formulary Match: {shortenDrugDisplayName(itemResult.matchedReference.drugName)}
                                 </span>
                                 <p className="text-slate-500 mt-0.5 font-mono tabular-nums">
-                                  Allowed {itemResult.matchedReference.minDose}–{itemResult.matchedReference.maxDose}{' '}
-                                  {itemResult.matchedReference.doseUnit} · Frequencies:{' '}
-                                  {(itemResult.matchedReference.allowedFrequencies || []).join(', ')} · Max{' '}
-                                  {itemResult.matchedReference.maxDurationDays} days
+                                  {itemResult.matchedReference.minDose > 0 || itemResult.matchedReference.maxDose > 0
+                                    ? `Allowed ${itemResult.matchedReference.minDose}–${itemResult.matchedReference.maxDose} ${itemResult.matchedReference.doseUnit}${itemResult.matchedReference.doseType === 'daily_total' ? '/day' : ''}`
+                                    : 'No dose bounds specified'}
+                                  {itemResult.matchedReference.maxDailyDose && itemResult.matchedReference.maxDailyDose > 0
+                                    ? ` · Max/day: ${itemResult.matchedReference.maxDailyDose} ${itemResult.matchedReference.doseUnit}/day`
+                                    : ''}
+                                  {itemResult.matchedReference.allowedFrequencies.length > 0
+                                    ? ` · Freq: ${itemResult.matchedReference.allowedFrequencies.join(', ')}`
+                                    : ''}
+                                  {itemResult.matchedReference.maxDurationDays > 0
+                                    ? ` · Max ${itemResult.matchedReference.maxDurationDays} days`
+                                    : ''}
                                 </p>
                               </div>
                             ) : (
-                              <div className="text-xs text-slate-600 bg-slate-50 border border-slate-200 rounded-lg p-3">
-                                Not listed in the formulary reference tab — evaluated against known error rules, duplicate check, and dispensed quantity math.
+                              <div className="text-slate-600 bg-slate-50 border border-slate-200 rounded-lg p-3">
+                                Not listed in <code className="font-mono">hctm formulary</code> — screened against <code className="font-mono">common errors</code>, <code className="font-mono">screening rules</code>, duplicate check, and 5-day inpatient supply math.
                               </div>
                             )}
 
-                            {itemResult.findings.map((finding, fIdx) => (
-                              <div
-                                key={fIdx}
-                                className="bg-white border border-slate-200 rounded-lg p-3 space-y-1.5 text-xs"
-                              >
-                                <div className="flex flex-wrap items-center justify-between gap-2">
-                                  <span className="font-semibold text-rose-700">
-                                    {finding.jenisKesalahan}
-                                  </span>
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      onAddException({
-                                        scope: 'This Patient Only',
-                                        rn: result.patient.rn,
-                                        drugKeyword: itemResult.item.drugName.split(' ')[0],
-                                        jenisKesalahan: finding.jenisKesalahan,
-                                        reason: `Reviewed by pharmacist on ${new Date().toLocaleDateString()}`,
-                                      })
-                                    }
-                                    className="inline-flex items-center gap-1 text-xs font-medium text-slate-700 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 px-2.5 py-1 rounded-md transition-colors cursor-pointer"
-                                  >
-                                    <ShieldCheck className="w-3.5 h-3.5" />
-                                    <span>Mark as Exception</span>
-                                  </button>
-                                </div>
-                                <p className="text-slate-800">{finding.keterangan}</p>
-                                {finding.details.map((d, dIdx) => (
-                                  <p key={dIdx} className="text-slate-500">
-                                    {d.rationale}
-                                  </p>
-                                ))}
-                              </div>
-                            ))}
-
-                            {itemResult.findings.length === 0 && (
-                              <div className="text-xs text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg p-3 flex items-center gap-2">
-                                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                                <span>
-                                  Passed screening with no dose, frequency, duration, duplicate, or known-error issues.
-                                </span>
-                              </div>
+                            {itemResult.findings.map((finding, fIdx) =>
+                              finding.details.map((d, dIdx) => (
+                                <p key={`${fIdx}-${dIdx}`} className="text-slate-600 pl-1">
+                                  · {d.rationale}
+                                </p>
+                              ))
                             )}
                           </div>
                         )}
@@ -1299,8 +1408,13 @@ Disediakan : 30 Hari 30 BIJI`;
                           <td className="py-2.5 px-4 font-mono text-slate-900 tabular-nums">
                             {rxId}
                           </td>
-                          <td className="py-2.5 px-4 font-medium text-slate-900">
-                            {itemRes.item.drugName}
+                          <td className="py-2.5 px-4 font-medium text-slate-900 whitespace-nowrap">
+                            {shortenDrugDisplayName(itemRes.item.drugName)}
+                            {itemRes.drugClass && (
+                              <span className="ml-1.5 text-[11px] font-semibold text-slate-500">
+                                [{itemRes.drugClass}]
+                              </span>
+                            )}
                           </td>
                           <td className="py-2.5 px-4 font-mono tabular-nums">
                             {itemRes.item.doseValue} {itemRes.item.doseUnit}

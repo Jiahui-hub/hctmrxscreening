@@ -1,26 +1,42 @@
 import {
+  DrugClassTag,
   FormularyColumnMapping,
   FormularyReference,
+  JiaDraftRule,
   KnownErrorAttribute,
   KnownErrorColumnMapping,
   KnownErrorRule,
+  LoggedMedicationError,
   ReviewedException,
+  ScreeningOutcomeType,
   SheetConnectionConfig,
 } from '../types';
 import { normalizeDrugName } from './screeningEngine';
 
-const STORAGE_KEY = 'medscreen_sheet_connection_v1';
+const STORAGE_KEY = 'medscreen_sheet_connection_v2';
+const LEGACY_STORAGE_KEY = 'medscreen_sheet_connection_v1';
+
+// Set VITE_SHEET_WEBAPP_URL in Vercel / .env to lock the permanent Apps Script /exec URL for all users
+export const LOCKED_WEB_APP_URL: string = (
+  (import.meta as any).env?.VITE_SHEET_WEBAPP_URL || ''
+).trim();
+
+export const LOCKED_SHEET_URL: string = (
+  (import.meta as any).env?.VITE_GOOGLE_SHEET_URL || ''
+).trim();
 
 export const EMPTY_FORMULARY_MAPPING: FormularyColumnMapping = {
   drugName: '',
   minDose: '',
   maxDose: '',
+  maxDailyDose: '',
   doseUnit: '',
   doseType: '',
   allowedFrequencies: '',
   maxDurationDays: '',
   category: '',
   indication: '',
+  commonDose: '',
   notes: '',
 };
 
@@ -35,10 +51,12 @@ export const EMPTY_ERRORS_MAPPING: KnownErrorColumnMapping = {
 };
 
 export const DEFAULT_SHEET_CONFIG: SheetConnectionConfig = {
-  sheetUrl: '',
-  webAppUrl: '',
-  databaseTabName: 'database',
-  errorsTabName: 'medication error',
+  sheetUrl: LOCKED_SHEET_URL,
+  webAppUrl: LOCKED_WEB_APP_URL,
+  databaseTabName: 'hctm formulary',
+  errorsTabName: 'common errors',
+  screeningRulesTabName: 'screening rules',
+  loggedErrorsTabName: 'medication errors',
   exceptionsTabName: 'Reviewed Exceptions',
   autoSyncOnLoad: true,
   formularyMapping: { ...EMPTY_FORMULARY_MAPPING },
@@ -47,12 +65,35 @@ export const DEFAULT_SHEET_CONFIG: SheetConnectionConfig = {
 
 export function loadSheetConfig(): SheetConnectionConfig {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const raw =
+      localStorage.getItem(STORAGE_KEY) || localStorage.getItem(LEGACY_STORAGE_KEY);
     if (!raw) return DEFAULT_SHEET_CONFIG;
     const parsed = JSON.parse(raw);
+
+    const migratedDbTab =
+      !parsed.databaseTabName || parsed.databaseTabName === 'database'
+        ? 'hctm formulary'
+        : parsed.databaseTabName;
+    const migratedErrTab =
+      !parsed.errorsTabName || parsed.errorsTabName === 'medication error'
+        ? 'common errors'
+        : parsed.errorsTabName;
+    const rawRulesTab = parsed.screeningRulesTabName || parsed.jiaDraftTabName || '';
+    const migratedRulesTab =
+      !rawRulesTab || rawRulesTab.trim().toLowerCase() === 'jia draft'
+        ? 'screening rules'
+        : rawRulesTab;
+
     return {
       ...DEFAULT_SHEET_CONFIG,
       ...parsed,
+      sheetUrl: LOCKED_SHEET_URL || parsed.sheetUrl || '',
+      webAppUrl: LOCKED_WEB_APP_URL || parsed.webAppUrl || '',
+      databaseTabName: migratedDbTab,
+      errorsTabName: migratedErrTab,
+      screeningRulesTabName: migratedRulesTab,
+      loggedErrorsTabName: parsed.loggedErrorsTabName || 'medication errors',
+      autoSyncOnLoad: true,
       formularyMapping: {
         ...EMPTY_FORMULARY_MAPPING,
         ...(parsed.formularyMapping || {}),
@@ -79,80 +120,215 @@ function normHeader(h: string): string {
   return h.toLowerCase().replace(/[^a-z0-9]/g, '');
 }
 
-function findBestHeader(headers: string[], candidates: string[], current: string): string {
-  if (current && headers.includes(current)) return current;
+function findBestHeader(
+  headers: string[],
+  candidates: string[],
+  current: string,
+  excludePattern?: RegExp
+): string {
+  const usable = excludePattern
+    ? headers.filter((h) => !excludePattern.test(h))
+    : headers;
+
+  if (current && usable.includes(current)) return current;
+
   const normalizedMap = new Map<string, string>();
-  headers.forEach((h) => {
+  usable.forEach((h) => {
     normalizedMap.set(normHeader(h), h);
   });
 
+  // 1. Exact normalized match
   for (const cand of candidates) {
     const exact = normalizedMap.get(normHeader(cand));
     if (exact) return exact;
   }
 
+  // 2. Partial substring match (only for candidates with length >= 4 to avoid "min"/"max" false hits)
   for (const cand of candidates) {
     const candNorm = normHeader(cand);
-    const partial = headers.find((h) => normHeader(h).includes(candNorm));
+    if (candNorm.length < 4) continue;
+    const partial = usable.find((h) => normHeader(h).includes(candNorm));
     if (partial) return partial;
   }
 
   return '';
 }
 
+function isDailyDoseHeader(header: string): boolean {
+  if (!header) return false;
+  return /(\/\s*day|per\s*day|daily|sehari|\/\s*24\s*h|24\s*hr|\bmdd\b|total\s*daily)/i.test(
+    header
+  );
+}
+
 export function autoDetectFormularyMapping(
   headers: string[],
   existing: FormularyColumnMapping
 ): FormularyColumnMapping {
+  const maxDailyDose = findBestHeader(
+    headers,
+    [
+      'max_daily_dose',
+      'max daily dose',
+      'maxdailydose',
+      'max dose per day',
+      'max dose/day',
+      'max dose / day',
+      'max_dose_per_day',
+      'max_dose_day',
+      'max/day',
+      'max per day',
+      'daily max',
+      'daily_max',
+      'daily max dose',
+      'maximum daily dose',
+      'max total daily dose',
+      'total daily dose',
+      'max daily',
+      'dos max sehari',
+      'dos maks sehari',
+      'max sehari',
+      'mdd',
+    ],
+    existing.maxDailyDose,
+    /(duration|days?|tempoh|supply)/i
+  );
+
+  // Exclude duration/day-supply columns AND prevent matching a distinct maxDailyDose column when searching for single maxDose
+  const maxSingleExclude = /(duration|tempoh|supply|max\s*days?|days?\s*max|max_days?|unit)/i;
+
+  let maxDose = findBestHeader(
+    headers.filter((h) => h !== maxDailyDose),
+    [
+      'max_single_dose',
+      'max single dose',
+      'max_dose',
+      'max dose',
+      'maxdose',
+      'maximum dose',
+      'dos max',
+      'dos maks',
+      'max_dos',
+      'upper dose',
+      'max dose (mg)',
+      'max dose (g)',
+      'max dose (mcg)',
+      'max',
+    ],
+    existing.maxDose === maxDailyDose ? '' : existing.maxDose,
+    maxSingleExclude
+  );
+
+  // Also ensure single maxDose doesn't accidentally point to a clearly non-dose column like "Max Days"
+  if (maxDose && /(duration|tempoh|supply|days?\b)/i.test(maxDose) && !/\/\s*day|per\s*day|daily/i.test(maxDose)) {
+    maxDose = '';
+  }
+
+  // If the user has only a single "Max Dose" column (and no separate daily column), still expose it cleanly
+  // while our mapper checks isDailyDoseHeader(maxDose) OR treats it as a daily cap when appropriate.
+  const minDose = findBestHeader(
+    headers,
+    [
+      'min_dose',
+      'min dose',
+      'mindose',
+      'min_single_dose',
+      'min single dose',
+      'minimum dose',
+      'dos min',
+      'starting dose',
+      'lower dose',
+      'min dose (mg)',
+      'min dose (g)',
+      'min',
+    ],
+    existing.minDose,
+    /(admin|amin|minute|duration|days?|tempoh|supply|age|weight|unit)/i
+  );
+
   return {
     drugName: findBestHeader(
       headers,
-      ['drug_name', 'drug name', 'drug', 'medication', 'nama ubat', 'generic name', 'item'],
+      ['drug_name', 'drug name', 'drug', 'medication', 'nama ubat', 'generic name', 'item', 'ubat'],
       existing.drugName
     ),
-    minDose: findBestHeader(
-      headers,
-      ['min_dose', 'min dose', 'mindose', 'min', 'dos min', 'minimum dose'],
-      existing.minDose
-    ),
-    maxDose: findBestHeader(
-      headers,
-      ['max_dose', 'max dose', 'maxdose', 'max', 'dos max', 'maximum dose'],
-      existing.maxDose
-    ),
+    minDose,
+    maxDose,
+    maxDailyDose,
     doseUnit: findBestHeader(
       headers,
-      ['dose_unit', 'dose unit', 'unit', 'units'],
-      existing.doseUnit
+      ['dose_unit', 'dose unit', 'doseunit', 'unit', 'units', 'unit dos'],
+      existing.doseUnit,
+      /(max\s*daily|duration|days?|freq)/i
     ),
     doseType: findBestHeader(
       headers,
-      ['dose_type', 'dose type', 'type', 'basis'],
-      existing.doseType
+      ['dose_type', 'dose type', 'dosetype', 'type', 'basis', 'dose basis'],
+      existing.doseType,
+      /(error|flag|drug)/i
     ),
     allowedFrequencies: findBestHeader(
       headers,
-      ['allowed_freqs', 'allowed frequencies', 'allowed_frequencies', 'frequency', 'freqs', 'freq', 'kekerapan'],
-      existing.allowedFrequencies
+      [
+        'allowed_freqs',
+        'allowed_freq',
+        'allowed freq',
+        'allowed frequencies',
+        'allowed_frequencies',
+        'normal frequency',
+        'common frequency',
+        'usual frequency',
+        'dosing frequency',
+        'frequency',
+        'frequencies',
+        'freqs',
+        'freq',
+        'frekuensi',
+        'kekerapan',
+        'times per day',
+        'times/day',
+        'x/day',
+      ],
+      existing.allowedFrequencies,
+      /(error|wrong|max\s*dose|min\s*dose|duration|days?)/i
     ),
     maxDurationDays: findBestHeader(
       headers,
-      ['max_duration_days', 'max duration (days)', 'max duration', 'max_duration', 'duration', 'max days', 'tempoh'],
-      existing.maxDurationDays
+      ['max_duration_days', 'max duration (days)', 'max duration', 'max_duration', 'max days', 'max_days', 'duration', 'tempoh', 'days supply'],
+      existing.maxDurationDays,
+      /(max\s*dose|daily\s*dose|freq)/i
     ),
     category: findBestHeader(
       headers,
       ['category', 'kategori', 'cat', 'formulary category'],
-      existing.category
+      existing.category,
+      /(error|class)/i
     ),
     indication: findBestHeader(
       headers,
       ['indication', 'indikasi', 'clinical indication', 'use'],
       existing.indication
     ),
+    commonDose: findBestHeader(
+      headers,
+      [
+        'common_dose',
+        'common dose',
+        'commondose',
+        'standard dose',
+        'usual dose',
+        'normal dose',
+        'typical dose',
+        'recommended dose',
+        'adult dose',
+        'dos biasa',
+        'common dosing',
+      ],
+      existing.commonDose
+    ),
     notes: findBestHeader(
       headers,
-      ['notes', 'note', 'remarks', 'catatan', 'clinical notes'],
+      ['notes', 'note', 'remarks', 'catatan', 'clinical notes', 'remark', 'comment'],
       existing.notes
     ),
   };
@@ -216,31 +392,420 @@ function parseNumeric(val: string, fallback: number): number {
   return Number.isFinite(num) ? num : fallback;
 }
 
-function normalizeAllowedFreqToken(token: string): string {
-  const clean = token.trim().toUpperCase().replace(/[^A-Z0-9/]/g, '');
-  if (!clean) return '';
-  if (clean === '1X' || clean === '1XDAILY' || clean === 'ONCEDAILY' || clean === 'DAILY') return 'OD';
-  if (clean === '2X' || clean === '2XDAILY' || clean === 'TWICEDAILY' || clean === 'BID') return 'BD';
-  if (clean === '3X' || clean === '3XDAILY' || clean === 'TID') return 'TDS';
-  if (clean === '4X' || clean === '4XDAILY') return 'QID';
-  return clean;
+const TIMES_TO_FREQ_CODE: Record<number, string> = {
+  1: 'OD',
+  2: 'BD',
+  3: 'TDS',
+  4: 'QID',
+  5: '5x/day',
+  6: '6x/day',
+};
+
+const FREQ_ORDER = ['OD', 'BD', 'TDS', 'QID'];
+
+const MONTH_TO_NUM: Record<string, number> = {
+  JAN: 1,
+  FEB: 2,
+  MAR: 3,
+  APR: 4,
+  MAY: 5,
+  JUN: 6,
+};
+
+const NOISE_FREQ_TOKENS = new Set([
+  'X', 'DAY', 'DAILY', 'DAYS', 'TIME', 'TIMES', 'PER', 'A', 'OR', 'TO',
+  'SEHARI', 'HOURLY', 'HR', 'HRS', 'HOUR', 'HOURS', 'EVERY', 'Q', 'OF',
+  'MAX', 'MIN', 'UP', 'AND', 'ALLOWED', 'FREQ', 'FREQUENCY', 'X/DAY', 'TIMES/DAY',
+]);
+
+/**
+ * Expands numeric times/day, ranges ("2-3" -> BD, TDS), compact pairs ("34" -> TDS, QID),
+ * named ranges ("BD-QID" -> BD, TDS, QID), hourly codes ("q8h" -> TDS, "q12h" -> BD, "q24h" -> OD),
+ * and recovers ranges that Google Sheets accidentally auto-formatted as dates (e.g. "3-Apr" -> TDS, QID).
+ */
+export function parseAllowedFrequencies(raw: string): string[] {
+  if (!raw || !raw.trim()) return [];
+  const results = new Set<string>();
+
+  const addRange = (start: number, end: number) => {
+    const lo = Math.min(start, end);
+    const hi = Math.max(start, end);
+    for (let n = lo; n <= hi; n++) {
+      if (TIMES_TO_FREQ_CODE[n]) results.add(TIMES_TO_FREQ_CODE[n]);
+    }
+  };
+
+  let text = raw.trim();
+
+  // Recover Google Sheets accidental date conversion (e.g. "3-Apr", "Apr-03", "2-Mar", "Mar 2", "03/04")
+  const dateMonthMatch =
+    text.match(/^(\d{1,2})[-\s/](Jan|Feb|Mar|Apr|May|Jun)\b/i) ||
+    text.match(/^(Jan|Feb|Mar|Apr|May|Jun)[-\s/](\d{1,2})\b/i);
+  if (dateMonthMatch) {
+    const isNumFirst = /^\d/.test(dateMonthMatch[1]);
+    const a = isNumFirst ? parseInt(dateMonthMatch[1], 10) : MONTH_TO_NUM[dateMonthMatch[1].toUpperCase()];
+    const b = isNumFirst ? MONTH_TO_NUM[dateMonthMatch[2].toUpperCase()] : parseInt(dateMonthMatch[2], 10);
+    if (a >= 1 && a <= 6 && b >= 1 && b <= 6) {
+      addRange(a, b);
+      return Array.from(results);
+    }
+  }
+
+  // ISO date fallback (e.g. "2026-03-04")
+  const isoDateMatch = text.match(/^(?:19|20)\d{2}-0?([1-6])-0?([1-6])$/);
+  if (isoDateMatch) {
+    addRange(parseInt(isoDateMatch[1], 10), parseInt(isoDateMatch[2], 10));
+    return Array.from(results);
+  }
+
+  // Normalize text phrases before splitting
+  text = text
+    .replace(/\bonce\s+(?:a\s+)?daily\b|\b1\s*x\s*(?:sehari|daily|\/\s*day)\b/gi, ' OD ')
+    .replace(/\btwice\s+(?:a\s+)?daily\b|\b2\s*x\s*(?:sehari|daily|\/\s*day)\b/gi, ' BD ')
+    .replace(/\bthree\s+times\s+(?:a\s+)?daily\b|\bthrice\s+daily\b|\b3\s*x\s*(?:sehari|daily|\/\s*day)\b/gi, ' TDS ')
+    .replace(/\bfour\s+times\s+(?:a\s+)?daily\b|\b4\s*x\s*(?:sehari|daily|\/\s*day)\b/gi, ' QID ')
+    .replace(/\b(?:q|every\s*)?24\s*(?:h|hr|hrs|hour|hours|hourly)\b/gi, ' OD ')
+    .replace(/\b(?:q|every\s*)?12\s*(?:h|hr|hrs|hour|hours|hourly)\b/gi, ' BD ')
+    .replace(/\b(?:q|every\s*)?8\s*(?:h|hr|hrs|hour|hours|hourly)\b/gi, ' TDS ')
+    .replace(/\b(?:q|every\s*)?6\s*(?:h|hr|hrs|hour|hours|hourly)\b/gi, ' QID ')
+    .replace(/\b(?:q|every\s*)?4\s*(?:h|hr|hrs|hour|hours|hourly)\b/gi, ' 6x/day ')
+    .replace(/(\d)\s*(?:-|–|—|to)\s*(\d)/gi, '$1-$2')
+    .replace(/(\d-\d)\s*x\s*(?:\/\s*day|daily|sehari|a\s*day)?/gi, '$1 ')
+    .replace(/\b(OD|BD|TDS|QID)\s*(?:-|–|—|to)\s*(OD|BD|TDS|QID)\b/gi, (_m, a: string, b: string) => {
+      const iA = FREQ_ORDER.indexOf(a.toUpperCase());
+      const iB = FREQ_ORDER.indexOf(b.toUpperCase());
+      if (iA !== -1 && iB !== -1) {
+        const lo = Math.min(iA, iB);
+        const hi = Math.max(iA, iB);
+        return ` ${FREQ_ORDER.slice(lo, hi + 1).join(',')} `;
+      }
+      return ` ${a},${b} `;
+    })
+    .replace(/\b(\d+)\s*times?\s*(?:per|a|\/)?\s*day\b/gi, ' $1 ')
+    .replace(/\b(\d+)\s*(?:\/\s*day|sehari|daily)\b/gi, ' $1 ');
+
+  const addCode = (token: string) => {
+    const clean = token.trim().toUpperCase().replace(/[^A-Z0-9/-]/g, '');
+    if (!clean || NOISE_FREQ_TOKENS.has(clean)) return;
+
+    // Preserve 5x/day, 6x/day
+    if (/^[56]X\/DAY$/.test(clean)) {
+      results.add(clean.toLowerCase());
+      return;
+    }
+
+    // Range like "2-3", "3-4", "1-3", "2/3"
+    const rangeMatch = clean.match(/^([1-6])[-–/]([1-6])$/);
+    if (rangeMatch) {
+      addRange(parseInt(rangeMatch[1], 10), parseInt(rangeMatch[2], 10));
+      return;
+    }
+
+    // Compact two-digit range like "34" -> TDS, QID or "23" -> BD, TDS
+    if (/^[1-5][2-6]$/.test(clean)) {
+      const a = parseInt(clean[0], 10);
+      const b = parseInt(clean[1], 10);
+      if (a < b) {
+        addRange(a, b);
+        return;
+      }
+    }
+
+    // Single numeric times per day ("1", "2", "3", "4")
+    if (/^[1-6]$/.test(clean)) {
+      const n = parseInt(clean, 10);
+      if (TIMES_TO_FREQ_CODE[n]) results.add(TIMES_TO_FREQ_CODE[n]);
+      return;
+    }
+
+    if (clean === '1X' || clean === '1XDAILY' || clean === 'ONCEDAILY' || clean === 'DAILY' || clean === 'Q24H' || clean === 'NOCTE') {
+      results.add(clean === 'NOCTE' ? 'ON' : 'OD');
+      return;
+    }
+    if (clean === '2X' || clean === '2XDAILY' || clean === 'TWICEDAILY' || clean === 'BID' || clean === 'Q12H') {
+      results.add('BD');
+      return;
+    }
+    if (clean === '3X' || clean === '3XDAILY' || clean === 'TID' || clean === 'Q8H') {
+      results.add('TDS');
+      return;
+    }
+    if (clean === '4X' || clean === '4XDAILY' || clean === 'Q6H') {
+      results.add('QID');
+      return;
+    }
+    if (clean === '5X' || clean === '5XDAILY') {
+      results.add('5x/day');
+      return;
+    }
+    if (clean === '6X' || clean === '6XDAILY' || clean === 'Q4H') {
+      results.add('6x/day');
+      return;
+    }
+    if (clean === 'PRN' || clean === 'SOS') {
+      results.add('PRN');
+      return;
+    }
+    if (clean === 'STAT' || clean === 'OD' || clean === 'BD' || clean === 'TDS' || clean === 'QID' || clean === 'OM' || clean === 'ON' || clean === 'EOD') {
+      results.add(clean);
+      return;
+    }
+    // Accept concise clinical frequency codes like Q48H, WEEKLY, ALT, etc. Ignore long prose words.
+    if (/^(Q\d+H|WEEKLY|2X\/WEEK|3X\/WEEK|EOD|ALT|MANE|BD\/TDS)$/.test(clean)) {
+      results.add(clean);
+    }
+  };
+
+  text.split(/[|,;\s]+/).forEach((part) => {
+    if (!part) return;
+    if (/^[A-Z]+\/[A-Z]+$/i.test(part) && !/^X\/DAY$/i.test(part)) {
+      part.split('/').forEach(addCode);
+    } else {
+      addCode(part);
+    }
+  });
+
+  return Array.from(results);
 }
 
-function parseDoseBounds(minRaw: string, maxRaw: string): { minDose: number; maxDose: number } {
-  const rangeMatch = !maxRaw && minRaw.match(/(\d+(?:\.\d+)?)\s*[-–to]+\s*(\d+(?:\.\d+)?)/i);
+/**
+ * Infers colour-coded drug class from Google Sheet row background hex:
+ * Blue -> Extemp, Red -> Floorstock, Grey -> CDR, Yellow -> DDA
+ */
+export function detectDrugClassFromRow(row: Record<string, unknown>): DrugClassTag | null {
+  const explicit = String(row['__drugClass'] || row['Class'] || row['drug_class'] || '').trim();
+  if (explicit === 'Extemp' || explicit === 'Floorstock' || explicit === 'CDR' || explicit === 'DDA') {
+    return explicit;
+  }
+
+  const hex = String(row['__rowBg'] || '').trim().toLowerCase();
+  if (!hex || !hex.startsWith('#') || (hex.length !== 7 && hex.length !== 4)) {
+    return null;
+  }
+
+  const fullHex =
+    hex.length === 4
+      ? `#${hex[1]}${hex[1]}${hex[2]}${hex[2]}${hex[3]}${hex[3]}`
+      : hex;
+  const r = parseInt(fullHex.slice(1, 3), 16);
+  const g = parseInt(fullHex.slice(3, 5), 16);
+  const b = parseInt(fullHex.slice(5, 7), 16);
+
+  if (Number.isNaN(r) || Number.isNaN(g) || Number.isNaN(b)) return null;
+  // Ignore near-white backgrounds
+  if (r >= 246 && g >= 246 && b >= 246) return null;
+
+  // Yellow (DDA)
+  if (r >= 185 && g >= 155 && b <= Math.min(r, g) - 25) {
+    return 'DDA';
+  }
+  // Red / Pink (Floorstock)
+  if (r > g + 22 && r > b + 20) {
+    return 'Floorstock';
+  }
+  // Blue (Extemp)
+  if (b > r + 18 && b >= g - 5) {
+    return 'Extemp';
+  }
+  // Grey (CDR)
+  if (Math.max(r, g, b) - Math.min(r, g, b) <= 18 && r < 245 && r >= 55) {
+    return 'CDR';
+  }
+
+  return null;
+}
+
+const MASS_TO_MG: Record<string, number> = {
+  KG: 1000000,
+  G: 1000,
+  GM: 1000,
+  GRAM: 1000,
+  GRAMS: 1000,
+  MG: 1,
+  MCG: 0.001,
+  UG: 0.001,
+};
+
+function convertMassValue(value: number, fromUnit: string, toUnit: string): number {
+  const from = fromUnit.toUpperCase();
+  const to = toUnit.toUpperCase();
+  if (MASS_TO_MG[from] !== undefined && MASS_TO_MG[to] !== undefined) {
+    return Number(((value * MASS_TO_MG[from]) / MASS_TO_MG[to]).toFixed(4));
+  }
+  return value;
+}
+
+interface ParsedDoseToken {
+  value: number;
+  unit: string;
+  isDaily: boolean;
+  isSingle: boolean;
+}
+
+/**
+ * Parses dose cells such as "4 g/day", "4000mg", "1.5 g", "2-4 g/day", "1,000 mg daily", "2 tab/dose".
+ * Returns numeric value converted into targetUnit when mass units are compatible.
+ */
+function parseDoseToken(
+  raw: string,
+  targetUnit: string,
+  preferUpperBound: boolean
+): ParsedDoseToken {
+  if (!raw || !raw.trim()) {
+    return { value: 0, unit: targetUnit, isDaily: false, isSingle: false };
+  }
+  const cleaned = raw.replace(/,/g, '').trim();
+  const isDaily = /(\/\s*day|per\s*day|daily|sehari|\/\s*24\s*h|24\s*hr|\/\s*d\b)/i.test(cleaned);
+  const isSingle = /(\/\s*dose|per\s*dose|single\s*dose|each\s*dose)/i.test(cleaned);
+
+  // Extract inline unit if present (e.g. "4 g/day", "4000mg", "500 mcg")
+  const unitMatch = cleaned.match(/\d+(?:\.\d+)?\s*(KG|GRAMS|GRAM|GM|G|MG|MCG|UG|ML|IU|UNITS?|TAB|TABS|TABLET|CAP|CAPS|BIJI)\b/i);
+  let inlineUnit = unitMatch ? unitMatch[1].toUpperCase() : '';
+  if (inlineUnit === 'GM' || inlineUnit === 'GRAM' || inlineUnit === 'GRAMS') inlineUnit = 'G';
+  if (inlineUnit === 'UG') inlineUnit = 'MCG';
+  if (inlineUnit === 'TABS' || inlineUnit === 'TABLET') inlineUnit = 'TAB';
+  if (inlineUnit === 'CAPS') inlineUnit = 'CAP';
+  if (inlineUnit === 'UNITS') inlineUnit = 'UNIT';
+
+  // Range like "2-4 g/day" or "500 - 1000 mg"
+  const rangeMatch = cleaned.match(/(\d+(?:\.\d+)?)\s*(?:-|–|—|to)\s*(\d+(?:\.\d+)?)/i);
+  let rawNum = 0;
   if (rangeMatch) {
-    const minVal = parseFloat(rangeMatch[1]);
-    const maxVal = parseFloat(rangeMatch[2]);
+    const a = parseFloat(rangeMatch[1]);
+    const b = parseFloat(rangeMatch[2]);
+    if (Number.isFinite(a) && Number.isFinite(b)) {
+      rawNum = preferUpperBound ? Math.max(a, b) : Math.min(a, b);
+    }
+  } else {
+    rawNum = parseNumeric(cleaned, 0);
+  }
+
+  if (rawNum <= 0 || !Number.isFinite(rawNum)) {
+    return { value: 0, unit: inlineUnit || targetUnit, isDaily, isSingle };
+  }
+
+  const effectiveTarget = targetUnit || inlineUnit || 'MG';
+  if (inlineUnit && MASS_TO_MG[inlineUnit] !== undefined && MASS_TO_MG[effectiveTarget] !== undefined) {
     return {
-      minDose: Number.isFinite(minVal) ? minVal : 0,
-      maxDose: Number.isFinite(maxVal) ? maxVal : 0,
+      value: convertMassValue(rawNum, inlineUnit, effectiveTarget),
+      unit: effectiveTarget,
+      isDaily,
+      isSingle,
     };
   }
-  const minDose = parseNumeric(minRaw, 0);
-  const maxDose = parseNumeric(maxRaw, 0);
+
+  return {
+    value: rawNum,
+    unit: inlineUnit || effectiveTarget,
+    isDaily,
+    isSingle,
+  };
+}
+
+export function buildCommonDoseSummary(ref: {
+  minDose: number;
+  maxDose: number;
+  maxDailyDose?: number;
+  doseUnit: string;
+  doseType: string;
+  allowedFrequencies: string[];
+  maxDurationDays: number;
+  commonDose?: string;
+}): string {
+  if (ref.commonDose && ref.commonDose.trim()) {
+    return ref.commonDose.trim();
+  }
+  const parts: string[] = [];
+  if (ref.minDose > 0 && ref.maxDose > 0) {
+    const range =
+      ref.minDose === ref.maxDose
+        ? `${ref.minDose} ${ref.doseUnit}`
+        : `${ref.minDose}–${ref.maxDose} ${ref.doseUnit}`;
+    parts.push(`${range}${ref.doseType === 'daily_total' ? '/day' : ''}`);
+  } else if (ref.maxDose > 0) {
+    parts.push(`Max ${ref.maxDose} ${ref.doseUnit}${ref.doseType === 'daily_total' ? '/day' : ''}`);
+  } else if (ref.minDose > 0) {
+    parts.push(`Min ${ref.minDose} ${ref.doseUnit}`);
+  }
+  if (ref.maxDailyDose && ref.maxDailyDose > 0 && !(ref.doseType === 'daily_total' && ref.maxDailyDose === ref.maxDose)) {
+    parts.push(`Max ${ref.maxDailyDose} ${ref.doseUnit}/day`);
+  }
+  if (ref.allowedFrequencies.length > 0) {
+    parts.push(ref.allowedFrequencies.join(', '));
+  }
+  if (ref.maxDurationDays > 0) {
+    parts.push(`Max ${ref.maxDurationDays}d`);
+  }
+  return parts.join(' · ');
+}
+
+function parseDoseBounds(
+  minRaw: string,
+  maxRaw: string,
+  maxDailyRaw: string,
+  explicitUnit: string
+): {
+  minDose: number;
+  maxDose: number;
+  maxDailyDose: number;
+  unit: string;
+  hasDailyHint: boolean;
+  hasSingleHint: boolean;
+} {
+  // Choose base unit: explicit column first, else infer from max/min/maxDaily cells, else MG
+  let baseUnit = (explicitUnit || '').trim().toUpperCase();
+  if (baseUnit === 'GM' || baseUnit === 'GRAM' || baseUnit === 'GRAMS') baseUnit = 'G';
+  if (baseUnit === 'UG') baseUnit = 'MCG';
+  if (!baseUnit) {
+    const probe = [maxRaw, minRaw, maxDailyRaw].join(' ');
+    const m = probe.match(/\d+(?:\.\d+)?\s*(KG|GRAMS|GRAM|GM|G|MG|MCG|UG|ML|IU|UNIT|TAB|CAP|BIJI)\b/i);
+    if (m) {
+      let u = m[1].toUpperCase();
+      if (u === 'GM' || u === 'GRAM' || u === 'GRAMS') u = 'G';
+      if (u === 'UG') u = 'MCG';
+      baseUnit = u;
+    } else {
+      baseUnit = 'MG';
+    }
+  }
+
+  let minDose = 0;
+  let maxDose = 0;
+  let hasDailyHint = false;
+  let hasSingleHint = false;
+
+  // Handle combined range inside minRaw when maxRaw is blank (e.g. "500-1000 mg")
+  const combinedRangeMatch = !maxRaw.trim() && minRaw.replace(/,/g, '').match(/(\d+(?:\.\d+)?)\s*(?:-|–|—|to)\s*(\d+(?:\.\d+)?)/i);
+  if (combinedRangeMatch) {
+    const lowTok = parseDoseToken(minRaw, baseUnit, false);
+    const highTok = parseDoseToken(minRaw, baseUnit, true);
+    minDose = lowTok.value;
+    maxDose = highTok.value;
+    hasDailyHint = highTok.isDaily;
+    hasSingleHint = highTok.isSingle;
+  } else {
+    const minTok = parseDoseToken(minRaw, baseUnit, false);
+    const maxTok = parseDoseToken(maxRaw, baseUnit, true);
+    minDose = minTok.value;
+    maxDose = maxTok.value;
+    hasDailyHint = minTok.isDaily || maxTok.isDaily;
+    hasSingleHint = minTok.isSingle || maxTok.isSingle;
+  }
+
+  const maxDailyTok = parseDoseToken(maxDailyRaw, baseUnit, true);
+  let maxDailyDose = maxDailyTok.value;
+
+  if (maxDose > 0 && minDose > 0 && maxDose < minDose) {
+    maxDose = minDose;
+  }
+
   return {
     minDose: minDose > 0 ? minDose : 0,
-    maxDose: maxDose > 0 ? Math.max(maxDose, minDose > 0 ? minDose : 0) : 0,
+    maxDose: maxDose > 0 ? maxDose : 0,
+    maxDailyDose: maxDailyDose > 0 ? maxDailyDose : 0,
+    unit: baseUnit,
+    hasDailyHint: hasDailyHint || maxDailyTok.isDaily,
+    hasSingleHint,
   };
 }
 
@@ -249,45 +814,94 @@ export function mapRowsToFormulary(
   mapping: FormularyColumnMapping
 ): FormularyReference[] {
   const results: FormularyReference[] = [];
+  const maxHeaderIsDaily = isDailyDoseHeader(mapping.maxDose);
+  const minHeaderIsDaily = isDailyDoseHeader(mapping.minDose);
 
   rows.forEach((row, index) => {
     const drugName = getCell(row, mapping.drugName);
     if (!drugName) return;
 
-    const { minDose, maxDose } = parseDoseBounds(
-      getCell(row, mapping.minDose),
-      getCell(row, mapping.maxDose)
-    );
-    const doseUnit = (getCell(row, mapping.doseUnit) || 'MG').toUpperCase();
+    const minRaw = getCell(row, mapping.minDose);
+    const maxRaw = getCell(row, mapping.maxDose);
+    const maxDailyRaw = getCell(row, mapping.maxDailyDose);
+    const explicitUnit = getCell(row, mapping.doseUnit);
+
+    const parsedBounds = parseDoseBounds(minRaw, maxRaw, maxDailyRaw, explicitUnit);
     const doseTypeRaw = getCell(row, mapping.doseType).toLowerCase();
-    const doseType = doseTypeRaw.includes('daily') ? 'daily_total' : 'single';
+    const explicitSingle =
+      doseTypeRaw.includes('single') ||
+      doseTypeRaw.includes('per dose') ||
+      parsedBounds.hasSingleHint;
+    const explicitDaily =
+      doseTypeRaw.includes('daily') ||
+      doseTypeRaw.includes('/day') ||
+      doseTypeRaw.includes('per day') ||
+      doseTypeRaw.includes('sehari') ||
+      doseTypeRaw.includes('24h') ||
+      maxHeaderIsDaily ||
+      minHeaderIsDaily ||
+      parsedBounds.hasDailyHint;
+
+    // If the column/cell denotes a daily total (and isn't explicitly single), treat doseType as daily_total
+    const doseType = !explicitSingle && explicitDaily ? 'daily_total' : 'single';
+
+    let finalMaxDailyDose = parsedBounds.maxDailyDose;
+    if (finalMaxDailyDose <= 0 && doseType === 'daily_total' && parsedBounds.maxDose > 0) {
+      finalMaxDailyDose = parsedBounds.maxDose;
+    }
+
+    // Also inspect notes/commonDose for explicit "Max X mg/day" or "Max X g/day" ONLY when no maxDailyDose column provided
+    const notes = getCell(row, mapping.notes);
+    const commonDoseRaw = getCell(row, mapping.commonDose);
+    if (finalMaxDailyDose <= 0 && !maxDailyRaw && notes) {
+      const noteCapMatch = notes.match(
+        /\bmax(?:imum)?\s+(?:daily\s+)?(?:total\s+)?dose[:\s]*(\d+(?:[.,]\d+)?)\s*(g|gm|gram|mg|mcg)\s*(?:\/\s*day|per\s*day|daily|sehari|\/\s*24\s*h)\b/i
+      );
+      if (noteCapMatch) {
+        const capTok = parseDoseToken(
+          `${noteCapMatch[1]} ${noteCapMatch[2]}/day`,
+          parsedBounds.unit,
+          true
+        );
+        if (capTok.value > 0) finalMaxDailyDose = capTok.value;
+      }
+    }
 
     const freqsRaw = getCell(row, mapping.allowedFrequencies);
-    const allowedFrequencies = freqsRaw
-      ? freqsRaw
-          .split(/[|;,/\s]+/)
-          .map(normalizeAllowedFreqToken)
-          .filter(Boolean)
-      : [];
+    const allowedFrequencies = parseAllowedFrequencies(freqsRaw);
 
     const rawDuration = parseNumeric(getCell(row, mapping.maxDurationDays), 0);
     const maxDurationDays = rawDuration > 0 ? Math.round(rawDuration) : 0;
     const category = getCell(row, mapping.category) || 'B';
     const indication = getCell(row, mapping.indication) || 'General clinical indication';
-    const notes = getCell(row, mapping.notes);
+    const drugClass = detectDrugClassFromRow(row);
+
+    const commonDose = buildCommonDoseSummary({
+      minDose: parsedBounds.minDose,
+      maxDose: parsedBounds.maxDose,
+      maxDailyDose: finalMaxDailyDose > 0 ? finalMaxDailyDose : undefined,
+      doseUnit: parsedBounds.unit,
+      doseType,
+      allowedFrequencies,
+      maxDurationDays,
+      commonDose: commonDoseRaw,
+    });
 
     results.push({
       id: `gs-ref-${index + 1}`,
       drugName,
       normalizedName: normalizeDrugName(drugName) || drugName.toUpperCase(),
-      minDose,
-      maxDose,
-      doseUnit,
+      minDose: parsedBounds.minDose,
+      maxDose: parsedBounds.maxDose,
+      maxDailyDose: finalMaxDailyDose > 0 ? finalMaxDailyDose : undefined,
+      doseUnit: parsedBounds.unit,
       doseType,
       allowedFrequencies,
       maxDurationDays,
       category,
       indication,
+      commonDose,
+      drugClass,
       notes,
       updatedAt: new Date().toISOString(),
     });
@@ -338,6 +952,126 @@ export function mapRowsToKnownErrors(
   return results;
 }
 
+export function mapRowsToJiaDraftRules(rows: Record<string, unknown>[]): JiaDraftRule[] {
+  const rules: JiaDraftRule[] = [];
+
+  rows.forEach((row, idx) => {
+    const vals = Object.values(row).map((v) => String(v ?? '').trim()).filter(Boolean);
+    if (vals.length === 0) return;
+
+    const drugKeyword = String(
+      row['Drug'] ?? row['Drug_Keyword'] ?? row['Drug Name'] ?? row['drug'] ?? vals[0] ?? 'ALL'
+    )
+      .trim()
+      .toUpperCase();
+
+    const formScope = String(
+      row['Form'] ?? row['Unit'] ?? row['Dose_Unit'] ?? row['form'] ?? 'TAB'
+    )
+      .trim()
+      .toUpperCase();
+
+    const incrementsRaw = String(
+      row['Allowed_Increments'] ?? row['Allowed Increments'] ?? row['Increments'] ?? row['Acceptable'] ?? ''
+    ).trim();
+
+    const wrongPattern = String(
+      row['Wrong_Pattern'] ?? row['Wrong Value'] ?? row['Rule'] ?? row['Forbidden'] ?? ''
+    ).trim();
+
+    const correctGuidance = String(
+      row['Correct'] ?? row['Correct_Value'] ?? row['Guidance'] ?? row['Action'] ?? ''
+    ).trim();
+
+    const notes = String(
+      row['Notes'] ?? row['Remarks'] ?? row['Description'] ?? vals.slice(1).join(' · ')
+    ).trim();
+
+    if (incrementsRaw || /0\.25|0\.5|1\.25|1\.5|increment|fraction/i.test(vals.join(' '))) {
+      const nums = (incrementsRaw || vals.join(' '))
+        .match(/\d+(?:\.\d+)?/g)
+        ?.map((n) => parseFloat(n))
+        .filter((n) => Number.isFinite(n) && n > 0);
+      rules.push({
+        id: `rule-inc-${idx + 1}`,
+        drugKeyword: drugKeyword || 'ALL',
+        formScope: formScope || 'TAB',
+        ruleType: 'increment',
+        allowedIncrements: nums && nums.length > 0 ? nums : undefined,
+        correctGuidance: correctGuidance || 'Use standard tablet/capsule fractions (e.g. 0.5, 1, 1.25, 1.5)',
+        notes: notes || 'Screening rule: dose increment check',
+      });
+    } else if (wrongPattern) {
+      rules.push({
+        id: `rule-pat-${idx + 1}`,
+        drugKeyword: drugKeyword || 'ALL',
+        formScope: formScope || 'ALL',
+        ruleType: 'forbidden_pattern',
+        wrongPattern,
+        correctGuidance: correctGuidance || 'Verify against screening rules tab',
+        notes: notes || wrongPattern,
+      });
+    } else if (notes) {
+      rules.push({
+        id: `rule-note-${idx + 1}`,
+        drugKeyword: drugKeyword || 'ALL',
+        formScope: formScope || 'ALL',
+        ruleType: 'note',
+        notes,
+        correctGuidance,
+      });
+    }
+  });
+
+  return rules;
+}
+
+export function mapRowsToLoggedErrors(rows: Record<string, unknown>[]): LoggedMedicationError[] {
+  return rows
+    .map((row, idx): LoggedMedicationError | null => {
+      const vals = Object.values(row).map((v) => String(v ?? '').trim());
+      const drugName = String(
+        row['Drug_Name'] ?? row['Drug Name'] ?? row['Drug'] ?? vals[4] ?? ''
+      ).trim();
+      if (!drugName) return null;
+
+      const outcomeRaw = String(row['Outcome'] ?? vals[6] ?? 'KNOWN_ERROR_PATTERN')
+        .toUpperCase()
+        .replace(/\s+/g, '_');
+      const outcome: ScreeningOutcomeType =
+        outcomeRaw.includes('UNUSUAL')
+          ? 'UNUSUAL'
+          : outcomeRaw.includes('UNABLE')
+          ? 'UNABLE_TO_INTERPRET'
+          : outcomeRaw.includes('NORMAL')
+          ? 'NORMAL'
+          : 'KNOWN_ERROR_PATTERN';
+
+      const classRaw = String(row['Class'] ?? row['Drug_Class'] ?? '').trim();
+      const drugClass: DrugClassTag | null =
+        classRaw === 'Extemp' || classRaw === 'Floorstock' || classRaw === 'CDR' || classRaw === 'DDA'
+          ? classRaw
+          : null;
+
+      return {
+        id: `log-${idx + 1}`,
+        date: String(row['Date'] ?? row['Tarikh'] ?? vals[0] ?? '').trim(),
+        rn: String(row['RN'] ?? row['MRN'] ?? row['RN_Pesakit'] ?? vals[1] ?? 'N/A').trim(),
+        patientName: String(row['Patient_Name'] ?? row['Nama'] ?? vals[2] ?? 'Patient').trim(),
+        ward: String(row['Ward'] ?? row['Wad'] ?? vals[3] ?? 'General Ward').trim(),
+        drugName,
+        prescribedRegimen: String(row['Regimen'] ?? row['Prescribed'] ?? vals[5] ?? '').trim(),
+        outcome,
+        errorType: String(row['Error_Type'] ?? row['Jenis_Kesalahan'] ?? vals[7] ?? 'Medication Error').trim(),
+        details: String(row['Details'] ?? row['Keterangan'] ?? vals[8] ?? '').trim(),
+        commonDose: String(row['Common_Dose'] ?? row['HCTM_Common_Dose'] ?? '').trim(),
+        drugClass,
+        pharmacistDecision: String(row['Decision'] ?? row['Status'] ?? 'Logged').trim(),
+      };
+    })
+    .filter((x): x is LoggedMedicationError => x !== null);
+}
+
 export function mapRowsToExceptions(rows: Record<string, unknown>[]): ReviewedException[] {
   return rows
     .map((row, idx): ReviewedException | null => {
@@ -364,28 +1098,23 @@ export function mapRowsToExceptions(rows: Record<string, unknown>[]): ReviewedEx
     .filter((x): x is ReviewedException => x !== null);
 }
 
+export interface SheetTabPayload {
+  found: boolean;
+  tabName: string;
+  headers: string[];
+  rows: Record<string, unknown>[];
+}
+
 export interface SheetBridgePayload {
   ok: boolean;
   sheetTitle?: string;
   availableTabs?: string[];
-  database?: {
-    found: boolean;
-    tabName: string;
-    headers: string[];
-    rows: Record<string, unknown>[];
-  };
-  medicationErrors?: {
-    found: boolean;
-    tabName: string;
-    headers: string[];
-    rows: Record<string, unknown>[];
-  };
-  exceptions?: {
-    found: boolean;
-    tabName: string;
-    headers: string[];
-    rows: Record<string, unknown>[];
-  };
+  database?: SheetTabPayload;
+  medicationErrors?: SheetTabPayload;
+  screeningRules?: SheetTabPayload;
+  jiaDraft?: SheetTabPayload;
+  loggedErrors?: SheetTabPayload;
+  exceptions?: SheetTabPayload;
   syncedAt?: string;
   error?: string;
 }
@@ -413,10 +1142,15 @@ export async function fetchGoogleSheetBridge(
     throw new Error(validationError);
   }
 
+  const rulesTab = config.screeningRulesTabName.trim() || 'screening rules';
   const endpoint = new URL(config.webAppUrl.trim());
   endpoint.searchParams.set('action', 'sync');
-  endpoint.searchParams.set('databaseTab', config.databaseTabName.trim() || 'database');
-  endpoint.searchParams.set('errorsTab', config.errorsTabName.trim() || 'medication error');
+  endpoint.searchParams.set('databaseTab', config.databaseTabName.trim() || 'hctm formulary');
+  endpoint.searchParams.set('errorsTab', config.errorsTabName.trim() || 'common errors');
+  endpoint.searchParams.set('screeningRulesTab', rulesTab);
+  // Keep legacy query param for compatibility with existing Apps Script deployments
+  endpoint.searchParams.set('jiaDraftTab', rulesTab);
+  endpoint.searchParams.set('loggedErrorsTab', config.loggedErrorsTabName.trim() || 'medication errors');
   if (config.exceptionsTabName.trim()) {
     endpoint.searchParams.set('exceptionsTab', config.exceptionsTabName.trim());
   }
@@ -456,4 +1190,33 @@ export async function fetchGoogleSheetBridge(
   }
 
   return data;
+}
+
+export async function appendErrorsToGoogleSheet(
+  config: SheetConnectionConfig,
+  entries: LoggedMedicationError[]
+): Promise<{ ok: boolean; appended?: number; error?: string }> {
+  if (!config.webAppUrl.trim() || entries.length === 0) {
+    return { ok: false, appended: 0 };
+  }
+
+  try {
+    const response = await fetch(config.webAppUrl.trim(), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'text/plain;charset=utf-8',
+      },
+      body: JSON.stringify({
+        action: 'logErrors',
+        tabName: config.loggedErrorsTabName.trim() || 'medication errors',
+        rows: entries,
+      }),
+      redirect: 'follow',
+    });
+    const text = await response.text();
+    const parsed = JSON.parse(text);
+    return parsed;
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'Unable to log errors to Google Sheet.' };
+  }
 }

@@ -8,7 +8,9 @@ import { SheetSettingsView } from './components/SheetSettingsView';
 import {
   AppTab,
   FormularyReference,
+  JiaDraftRule,
   KnownErrorRule,
+  LoggedMedicationError,
   ScreenedPrescriptionResult,
   ReviewedException,
   SheetConnectionConfig,
@@ -20,15 +22,19 @@ import {
   INITIAL_REVIEWED_EXCEPTIONS,
   SAMPLE_PRESCRIPTION_TEXTS,
 } from './data/initialData';
-import { screenFullPrescription } from './utils/screeningEngine';
+import { screenFullPrescription, shortenDrugDisplayName } from './utils/screeningEngine';
 import {
+  LOCKED_WEB_APP_URL,
+  appendErrorsToGoogleSheet,
   autoDetectErrorsMapping,
   autoDetectFormularyMapping,
   fetchGoogleSheetBridge,
   loadSheetConfig,
   mapRowsToExceptions,
   mapRowsToFormulary,
+  mapRowsToJiaDraftRules,
   mapRowsToKnownErrors,
+  mapRowsToLoggedErrors,
   saveSheetConfig,
 } from './utils/sheetBridge';
 
@@ -38,6 +44,8 @@ export default function App() {
   // Core Databases (populated by built-in sample data or live Google Sheet)
   const [formulary, setFormulary] = useState<FormularyReference[]>(INITIAL_FORMULARY_DATA);
   const [knownErrors, setKnownErrors] = useState<KnownErrorRule[]>(INITIAL_KNOWN_ERRORS_DATA);
+  const [jiaDraftRules, setJiaDraftRules] = useState<JiaDraftRule[]>([]);
+  const [loggedErrors, setLoggedErrors] = useState<LoggedMedicationError[]>([]);
   const [exceptions, setExceptions] = useState<ReviewedException[]>(INITIAL_REVIEWED_EXCEPTIONS);
 
   // Google Sheet Connection State
@@ -53,6 +61,9 @@ export default function App() {
     errorsHeaders: [],
     rawDatabaseRows: [],
     rawErrorRows: [],
+    screeningRulesCount: 0,
+    loggedErrorsCount: 0,
+    isLockedUrl: Boolean(LOCKED_WEB_APP_URL),
   });
 
   // Screened Results History & Toast Feedback
@@ -114,6 +125,8 @@ export default function App() {
         const dbRows = payload.database?.rows || [];
         const errHeaders = payload.medicationErrors?.headers || [];
         const errRows = payload.medicationErrors?.rows || [];
+        const rulesRows = payload.screeningRules?.rows || payload.jiaDraft?.rows || [];
+        const loggedRows = payload.loggedErrors?.rows || [];
 
         const nextFormularyMap = autoDetectFormularyMapping(
           dbHeaders,
@@ -133,6 +146,8 @@ export default function App() {
 
         const mappedDb = mapRowsToFormulary(dbRows, nextFormularyMap);
         const mappedErrors = mapRowsToKnownErrors(errRows, nextErrorsMap);
+        const mappedRules = mapRowsToJiaDraftRules(rulesRows);
+        const mappedLoggedErrors = mapRowsToLoggedErrors(loggedRows);
         const mappedExceptions =
           payload.exceptions?.found && payload.exceptions.rows.length > 0
             ? mapRowsToExceptions(payload.exceptions.rows)
@@ -140,6 +155,8 @@ export default function App() {
 
         setFormulary(mappedDb);
         setKnownErrors(mappedErrors);
+        setJiaDraftRules(mappedRules);
+        setLoggedErrors(mappedLoggedErrors);
         if (mappedExceptions) {
           setExceptions(mappedExceptions);
         }
@@ -155,10 +172,13 @@ export default function App() {
           errorsHeaders: errHeaders,
           rawDatabaseRows: dbRows,
           rawErrorRows: errRows,
+          screeningRulesCount: mappedRules.length,
+          loggedErrorsCount: mappedLoggedErrors.length,
+          isLockedUrl: Boolean(LOCKED_WEB_APP_URL),
         });
 
         showToast(
-          `Synced ${mappedDb.length} drugs and ${mappedErrors.length} error rules from Google Sheet.`
+          `Synced ${mappedDb.length} drugs, ${mappedErrors.length} common errors, and ${mappedRules.length} screening rules.`
         );
       } catch (err: any) {
         setSyncState((prev) => ({
@@ -171,9 +191,71 @@ export default function App() {
     [sheetConfig]
   );
 
+  const handleResultsScreened = useCallback(
+    (newResults: ScreenedPrescriptionResult[]) => {
+      const newErrorRows: LoggedMedicationError[] = [];
+      newResults.forEach((rx) => {
+        rx.items.forEach((itemRes, idx) => {
+          if (itemRes.outcome === 'NORMAL') return;
+          const errorTypes =
+            itemRes.findings.map((f) => f.jenisKesalahan).filter(Boolean).join('; ') ||
+            'Unspecified';
+          const details = itemRes.findings.map((f) => f.keterangan).join(' | ');
+          newErrorRows.push({
+            id: `live-${rx.id}-${idx}`,
+            date: rx.patient.tarikh,
+            rn: rx.patient.rn,
+            patientName: rx.patient.nama,
+            ward: rx.patient.ward,
+            drugName: shortenDrugDisplayName(itemRes.item.drugName),
+            prescribedRegimen: `${itemRes.item.doseValue} ${itemRes.item.doseUnit} ${itemRes.item.freqCode} x ${itemRes.item.durationValue} ${itemRes.item.durationUnit}`,
+            outcome: itemRes.outcome,
+            errorType: errorTypes,
+            details,
+            commonDose: itemRes.commonDoseSummary || '',
+            drugClass: itemRes.drugClass || null,
+            pharmacistDecision: itemRes.pharmacistDecision || 'Pending',
+          });
+        });
+      });
+
+      if (newErrorRows.length === 0) return;
+
+      setLoggedErrors((prev) => {
+        const seen = new Set(
+          prev.map(
+            (e) =>
+              `${e.date}|${e.rn}|${e.drugName.toUpperCase()}|${e.errorType.toUpperCase()}`
+          )
+        );
+        const fresh = newErrorRows.filter((e) => {
+          const key = `${e.date}|${e.rn}|${e.drugName.toUpperCase()}|${e.errorType.toUpperCase()}`;
+          if (seen.has(key)) return false;
+          seen.add(key);
+          return true;
+        });
+        return [...fresh, ...prev];
+      });
+
+      if (sheetConfig.webAppUrl.trim()) {
+        void appendErrorsToGoogleSheet(sheetConfig, newErrorRows).then((res) => {
+          if (res.ok && res.appended && res.appended > 0) {
+            setSyncState((prev) => ({
+              ...prev,
+              loggedErrorsCount: (prev.loggedErrorsCount || 0) + (res.appended || 0),
+            }));
+          }
+        });
+      }
+    },
+    [sheetConfig]
+  );
+
   const handleResetToSample = () => {
     setFormulary(INITIAL_FORMULARY_DATA);
     setKnownErrors(INITIAL_KNOWN_ERRORS_DATA);
+    setJiaDraftRules([]);
+    setLoggedErrors([]);
     setExceptions(INITIAL_REVIEWED_EXCEPTIONS);
     setSyncState({
       status: 'idle',
@@ -186,6 +268,9 @@ export default function App() {
       errorsHeaders: [],
       rawDatabaseRows: [],
       rawErrorRows: [],
+      screeningRulesCount: 0,
+      loggedErrorsCount: 0,
+      isLockedUrl: Boolean(LOCKED_WEB_APP_URL),
     });
     showToast('Switched back to built-in sample formulary and error rules.');
   };
@@ -196,7 +281,8 @@ export default function App() {
       SAMPLE_PRESCRIPTION_TEXTS[0].text,
       INITIAL_FORMULARY_DATA,
       INITIAL_KNOWN_ERRORS_DATA,
-      INITIAL_REVIEWED_EXCEPTIONS
+      INITIAL_REVIEWED_EXCEPTIONS,
+      []
     );
     setResults([initialResult]);
 
@@ -221,12 +307,16 @@ export default function App() {
     );
   };
 
+  const hasWebAppUrl = Boolean(sheetConfig.webAppUrl.trim());
+
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 font-sans flex flex-col">
       <Navbar
         activeTab={activeTab}
         setActiveTab={setActiveTab}
         syncState={syncState}
+        hasWebAppUrl={hasWebAppUrl}
+        onSyncNow={() => void handleSyncSheet()}
       />
 
       {toastMessage && (
@@ -249,14 +339,16 @@ export default function App() {
           <ScreeningDashboard
             formulary={formulary}
             knownErrors={knownErrors}
+            jiaDraftRules={jiaDraftRules}
             exceptions={exceptions}
             results={results}
             setResults={setResults}
+            onResultsScreened={handleResultsScreened}
             onAddException={handleAddException}
             onNavigateToTab={setActiveTab}
             syncState={syncState}
             onSyncNow={() => handleSyncSheet()}
-            hasWebAppUrl={Boolean(sheetConfig.webAppUrl.trim())}
+            hasWebAppUrl={hasWebAppUrl}
           />
         )}
 
@@ -266,6 +358,7 @@ export default function App() {
             setFormulary={setFormulary}
             knownErrors={knownErrors}
             setKnownErrors={setKnownErrors}
+            jiaDraftRules={jiaDraftRules}
             exceptions={exceptions}
             setExceptions={setExceptions}
             syncState={syncState}
@@ -275,7 +368,9 @@ export default function App() {
           />
         )}
 
-        {activeTab === 'analytics' && <AnalyticsView results={results} />}
+        {activeTab === 'analytics' && (
+          <AnalyticsView results={results} loggedErrors={loggedErrors} />
+        )}
 
         {activeTab === 'settings' && (
           <SheetSettingsView
@@ -295,9 +390,19 @@ export default function App() {
           <span className="font-medium text-slate-700">
             MedScreen · Clinical Prescription Verification
           </span>
-          <span>Read-only Google Sheets bridge · Vercel compatible</span>
+          <div className="flex items-center gap-4">
+            <span>Google Sheets 4-tab bridge · Vercel compatible</span>
+            <button
+              type="button"
+              onClick={() => setActiveTab('settings')}
+              className="text-slate-400 hover:text-slate-700 underline cursor-pointer"
+            >
+              Sheet Settings
+            </button>
+          </div>
         </div>
       </footer>
     </div>
   );
 }
+

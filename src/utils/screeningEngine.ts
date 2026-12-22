@@ -1,5 +1,7 @@
 import { 
+  DrugClassTag,
   FormularyReference, 
+  JiaDraftRule,
   KnownErrorRule, 
   PrescribedItem, 
   PrescriptionPatient, 
@@ -10,6 +12,17 @@ import {
   ReviewedException,
   FindingDetail
 } from '../types';
+
+export const INPATIENT_DEFAULT_SUPPLY_DAYS = 5;
+
+export function shortenDrugDisplayName(name: string): string {
+  if (!name) return '';
+  return name
+    .replace(/\bTABLETS?\b/gi, 'TAB')
+    .replace(/\bCAPSULES?\b/gi, 'CAP')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
 
 // Helper for frequency code conversion
 export function freqTimesToCode(n: number): string {
@@ -142,13 +155,21 @@ function parseFrequencyExpression(line: string): {
     };
   }
 
-  const m2 = line.match(/\b(OD|BD|TDS|QID|STAT|PRN|ON|OM|EOD)\b\s*(?:x\s*)?(?:(\d+)\s*(Hari|Stat|Days?))?/i);
+  const m2 = line.match(/\b(OD|BD|TDS|QID|STAT|PRN|ON|OM|EOD|Q24H|Q12H|Q8H|Q6H|Q4H)\b\s*(?:x\s*)?(?:(\d+)\s*(Hari|Stat|Days?))?/i);
   if (m2 && m2.index !== undefined) {
-    const code = m2[1].toUpperCase();
+    const rawCode = m2[1].toUpperCase();
+    const hourlyMap: Record<string, { code: string; times: number }> = {
+      Q24H: { code: 'OD', times: 1 },
+      Q12H: { code: 'BD', times: 2 },
+      Q8H: { code: 'TDS', times: 3 },
+      Q6H: { code: 'QID', times: 4 },
+      Q4H: { code: '6x/day', times: 6 },
+    };
+    const code = hourlyMap[rawCode]?.code || rawCode;
     const codeToTimes: Record<string, number> = {
       OD: 1, OM: 1, ON: 1, STAT: 1, PRN: 1, EOD: 0.5, BD: 2, TDS: 3, QID: 4,
     };
-    const freqTimes = codeToTimes[code] ?? 1;
+    const freqTimes = hourlyMap[rawCode]?.times ?? codeToTimes[code] ?? 1;
     const durationValue = m2[2] ? parseInt(m2[2], 10) : 1;
     const durationUnit = m2[3] || (code === 'STAT' ? 'Stat' : 'Hari');
     if (m2[2] || code === 'STAT') {
@@ -348,15 +369,63 @@ export function findFormularyMatch(drugName: string, formulary: FormularyReferen
   return best;
 }
 
+const ORAL_SOLID_DOSE_UNITS = new Set([
+  'BIJI', 'TAB', 'TABLET', 'TABLETS', 'CAP', 'CAPSULE', 'CAPSULES', 'KAPSUL',
+]);
+
+const DRUG_CLASS_GUIDANCE: Record<DrugClassTag, string> = {
+  Extemp: 'Extemp (Blue) — Extemporaneous compounding item; verify formula, stability & expiry.',
+  Floorstock: 'Floorstock (Red) — Ward floor stock item; confirm if separate pharmacy dispensing is needed.',
+  CDR: 'CDR (Grey) — Cytotoxic Drug Reconstitution item; verify BSA/regimen & oncology endorsement.',
+  DDA: 'DDA (Yellow) — Dangerous Drugs Act item; verify DDA authorization & 5-day inpatient supply limit.',
+};
+
+function formatDoseNumber(n: number): string {
+  return Number.isFinite(n) ? String(Number(n.toFixed(4))) : '0';
+}
+
+function formatFormularyCommonDose(ref: FormularyReference | null): string | null {
+  if (!ref) return null;
+  if (ref.commonDose && ref.commonDose.trim()) return ref.commonDose.trim();
+
+  const parts: string[] = [];
+  if (ref.minDose > 0 && ref.maxDose > 0) {
+    const rng =
+      ref.minDose === ref.maxDose
+        ? `${formatDoseNumber(ref.minDose)} ${ref.doseUnit}`
+        : `${formatDoseNumber(ref.minDose)}–${formatDoseNumber(ref.maxDose)} ${ref.doseUnit}`;
+    parts.push(`${rng}${ref.doseType === 'daily_total' ? '/day' : ''}`);
+  } else if (ref.maxDose > 0) {
+    parts.push(`Max ${formatDoseNumber(ref.maxDose)} ${ref.doseUnit}${ref.doseType === 'daily_total' ? '/day' : ''}`);
+  } else if (ref.minDose > 0) {
+    parts.push(`Min ${formatDoseNumber(ref.minDose)} ${ref.doseUnit}`);
+  }
+  if (
+    ref.maxDailyDose &&
+    ref.maxDailyDose > 0 &&
+    !(ref.doseType === 'daily_total' && ref.maxDailyDose === ref.maxDose)
+  ) {
+    parts.push(`Max ${formatDoseNumber(ref.maxDailyDose)} ${ref.doseUnit}/day`);
+  }
+  if (ref.allowedFrequencies && ref.allowedFrequencies.length > 0) {
+    parts.push(ref.allowedFrequencies.join(', '));
+  }
+  if (ref.maxDurationDays > 0) {
+    parts.push(`Max ${ref.maxDurationDays}d`);
+  }
+  return parts.length > 0 ? parts.join(' · ') : null;
+}
+
 /**
- * Screen individual medication item against Formulary & Known Error Rules
+ * Screen individual medication item against Formulary, Common Errors & Jia Draft Definite Rules
  */
 export function screenMedicationItem(
   med: PrescribedItem,
   patient: PrescriptionPatient,
   formulary: FormularyReference[],
   knownErrors: KnownErrorRule[],
-  exceptions: ReviewedException[]
+  exceptions: ReviewedException[],
+  jiaDraftRules: JiaDraftRule[] = []
 ): ScreenedItemResult {
   const findings: ScreeningFinding[] = [];
   const details: FindingDetail[] = [];
@@ -425,71 +494,134 @@ export function screenMedicationItem(
   }
 
   const matchedRef = findFormularyMatch(med.drugName, formulary);
+  const drugClass: DrugClassTag | null = matchedRef?.drugClass || null;
+  const commonDoseSummary = formatFormularyCommonDose(matchedRef);
 
   if (matchedRef) {
-    // Matched Formulary entry exists! Check Min Dose, Max Dose, Allowed Freqs, Max Duration
-    const refUnit = (matchedRef.doseUnit || 'MG').toUpperCase();
-    const freqMultiplier = matchedRef.doseType === 'daily_total' && med.freqTimes > 0 ? med.freqTimes : 1;
+    // --- Special Colour-Coded Drug Class Check (Blue Extemp, Red Floorstock, Grey CDR, Yellow DDA) ---
+    if (drugClass) {
+      const classJenis = `Class Alert · ${drugClass}`;
+      if (!isExcepted(matchedRef.drugName, classJenis)) {
+        findings.push({
+          outcome: 'UNUSUAL',
+          jenisKesalahan: classJenis,
+          keterangan: DRUG_CLASS_GUIDANCE[drugClass],
+          details: [{
+            field: 'drug_class',
+            prescribedValue: `${drugClass} (${matchedRef.drugName})`,
+            referenceValue: commonDoseSummary || `${drugClass} verification protocol`,
+            rationale: DRUG_CLASS_GUIDANCE[drugClass],
+          }]
+        });
+      }
+    }
 
-    // Convert prescribed dose into the formulary's unit when compatible
-    let comparableDose: number | null = null;
-    let comparableUnitLabel = refUnit.toLowerCase();
+    // Matched Formulary entry exists! Check Single Dose, Daily Total (dose × frequency), Allowed Freqs, Max Duration
+    const refUnit = (matchedRef.doseUnit || 'MG').toUpperCase();
+    const effectiveFreqTimes = med.freqTimes > 0 ? med.freqTimes : 1;
+
+    // Convert prescribed single dose into the formulary's unit when compatible
+    let singleDoseComparable: number | null = null;
+    const comparableUnitLabel = refUnit.toLowerCase();
 
     if (UNIT_TO_MG[refUnit] !== undefined) {
       if (med.doseMg !== null) {
-        comparableDose = (med.doseMg * freqMultiplier) / UNIT_TO_MG[refUnit];
+        singleDoseComparable = med.doseMg / UNIT_TO_MG[refUnit];
       }
     } else if (
       COUNTABLE_UNITS.has(refUnit) &&
       COUNTABLE_UNITS.has(med.doseUnit.toUpperCase())
     ) {
-      comparableDose = med.doseValue * freqMultiplier;
+      singleDoseComparable = med.doseValue;
     } else if (refUnit === med.doseUnit.toUpperCase()) {
-      comparableDose = med.doseValue * freqMultiplier;
+      singleDoseComparable = med.doseValue;
     }
 
-    // --- Dose Bounds Check (only enforce positive bounds configured in sheet) ---
-    if (comparableDose !== null) {
+    // --- Dose Bounds & Max Daily Dose (dose × frequency) Cross-Check ---
+    if (singleDoseComparable !== null) {
       const TOLERANCE = 0.02; // 2% rounding tolerance
       const minBound = matchedRef.minDose;
       const maxBound = matchedRef.maxDose;
+      const maxDailyBound =
+        matchedRef.maxDailyDose && matchedRef.maxDailyDose > 0
+          ? matchedRef.maxDailyDose
+          : matchedRef.doseType === 'daily_total' && maxBound > 0
+          ? maxBound
+          : 0;
+      const dailyDoseComparable = singleDoseComparable * effectiveFreqTimes;
+      const freqLabel = `${med.freqCode} (${formatDoseNumber(effectiveFreqTimes)}x/day)`;
+      const isDailyBasis = matchedRef.doseType === 'daily_total';
+      const activeDoseValue = isDailyBasis ? dailyDoseComparable : singleDoseComparable;
+      const basisSuffix = isDailyBasis ? '/day' : '';
 
-      if (minBound > 0 && comparableDose < minBound * (1 - TOLERANCE)) {
+      let flaggedDailyOverdose = false;
+
+      // 1) Cross-check Total Daily Dose (dose × frequency) against maxDailyDose / daily max cap
+      if (maxDailyBound > 0 && dailyDoseComparable > maxDailyBound * (1 + TOLERANCE)) {
         const jenis = 'Wrong Dose';
+        flaggedDailyOverdose = true;
         if (!isExcepted(matchedRef.drugName, jenis)) {
           findings.push({
             outcome: 'UNUSUAL',
             jenisKesalahan: jenis,
-            keterangan: `Sub-therapeutic dose: Prescribed ${comparableDose}${comparableUnitLabel} INSTEAD OF min required ${minBound}${comparableUnitLabel} (Reference Range: ${minBound}-${maxBound}${comparableUnitLabel})`,
+            keterangan: `Max daily dose exceeded: ${formatDoseNumber(singleDoseComparable)} ${comparableUnitLabel} × ${freqLabel} = ${formatDoseNumber(dailyDoseComparable)} ${comparableUnitLabel}/day INSTEAD OF max ${formatDoseNumber(maxDailyBound)} ${comparableUnitLabel}/day`,
             details: [{
               field: 'dose',
-              prescribedValue: `${comparableDose}${comparableUnitLabel} (${med.doseValue} ${med.doseUnit})`,
-              referenceValue: `${minBound}${comparableUnitLabel}${maxBound > 0 ? ` - ${maxBound}${comparableUnitLabel}` : '+'}`,
-              rationale: `Dose of ${comparableDose}${comparableUnitLabel} falls below the minimum therapeutic threshold of ${minBound}${comparableUnitLabel}.`
+              prescribedValue: `${formatDoseNumber(singleDoseComparable)} ${comparableUnitLabel} × ${formatDoseNumber(effectiveFreqTimes)} = ${formatDoseNumber(dailyDoseComparable)} ${comparableUnitLabel}/day`,
+              referenceValue: `Max ${formatDoseNumber(maxDailyBound)} ${comparableUnitLabel}/day`,
+              rationale: `Total daily dose (${formatDoseNumber(dailyDoseComparable)} ${comparableUnitLabel}/day) calculated from dose × frequency exceeds the formulary maximum daily dose of ${formatDoseNumber(maxDailyBound)} ${comparableUnitLabel}/day.`
             }]
           });
         }
-      } else if (maxBound > 0 && comparableDose > maxBound * (1 + TOLERANCE)) {
+      }
+
+      // 2) Check Min / Max Bounds (single-dose basis, or daily-total basis if doseType === 'daily_total')
+      if (minBound > 0 && activeDoseValue < minBound * (1 - TOLERANCE)) {
         const jenis = 'Wrong Dose';
         if (!isExcepted(matchedRef.drugName, jenis)) {
+          const calcText = isDailyBasis
+            ? `${formatDoseNumber(singleDoseComparable)} ${comparableUnitLabel} × ${freqLabel} = ${formatDoseNumber(dailyDoseComparable)} ${comparableUnitLabel}/day`
+            : `${formatDoseNumber(singleDoseComparable)} ${comparableUnitLabel}`;
           findings.push({
             outcome: 'UNUSUAL',
             jenisKesalahan: jenis,
-            keterangan: `Overdose alert: Prescribed ${comparableDose}${comparableUnitLabel} INSTEAD OF max allowed ${maxBound}${comparableUnitLabel} (Reference Range: ${minBound}-${maxBound}${comparableUnitLabel})`,
+            keterangan: `Sub-therapeutic dose: Prescribed ${calcText} INSTEAD OF min required ${formatDoseNumber(minBound)} ${comparableUnitLabel}${basisSuffix} (Range: ${formatDoseNumber(minBound)}–${formatDoseNumber(maxBound)} ${comparableUnitLabel}${basisSuffix})`,
             details: [{
               field: 'dose',
-              prescribedValue: `${comparableDose}${comparableUnitLabel} (${med.doseValue} ${med.doseUnit})`,
-              referenceValue: `${minBound > 0 ? `${minBound}-` : ''}${maxBound}${comparableUnitLabel}`,
-              rationale: `Dose of ${comparableDose}${comparableUnitLabel} exceeds the maximum safe dose limit of ${maxBound}${comparableUnitLabel}.`
+              prescribedValue: `${calcText} (${med.doseValue} ${med.doseUnit})`,
+              referenceValue: `${formatDoseNumber(minBound)} ${comparableUnitLabel}${basisSuffix}${maxBound > 0 ? ` - ${formatDoseNumber(maxBound)} ${comparableUnitLabel}${basisSuffix}` : '+'}`,
+              rationale: `Prescribed dose falls below the minimum therapeutic threshold of ${formatDoseNumber(minBound)} ${comparableUnitLabel}${basisSuffix}.`
             }]
           });
         }
-      } else if (minBound > 0 || maxBound > 0) {
+      } else if (
+        maxBound > 0 &&
+        !(isDailyBasis && flaggedDailyOverdose) &&
+        activeDoseValue > maxBound * (1 + TOLERANCE)
+      ) {
+        const jenis = 'Wrong Dose';
+        if (!isExcepted(matchedRef.drugName, jenis)) {
+          const calcText = isDailyBasis
+            ? `${formatDoseNumber(singleDoseComparable)} ${comparableUnitLabel} × ${freqLabel} = ${formatDoseNumber(dailyDoseComparable)} ${comparableUnitLabel}/day`
+            : `${formatDoseNumber(singleDoseComparable)} ${comparableUnitLabel}`;
+          findings.push({
+            outcome: 'UNUSUAL',
+            jenisKesalahan: jenis,
+            keterangan: `Overdose alert: Prescribed ${calcText} INSTEAD OF max allowed ${formatDoseNumber(maxBound)} ${comparableUnitLabel}${basisSuffix} (Range: ${formatDoseNumber(minBound)}–${formatDoseNumber(maxBound)} ${comparableUnitLabel}${basisSuffix})`,
+            details: [{
+              field: 'dose',
+              prescribedValue: `${calcText} (${med.doseValue} ${med.doseUnit})`,
+              referenceValue: `${minBound > 0 ? `${formatDoseNumber(minBound)}-` : ''}${formatDoseNumber(maxBound)} ${comparableUnitLabel}${basisSuffix}`,
+              rationale: `Prescribed dose exceeds the maximum safe limit of ${formatDoseNumber(maxBound)} ${comparableUnitLabel}${basisSuffix}.`
+            }]
+          });
+        }
+      } else if (!flaggedDailyOverdose && (minBound > 0 || maxBound > 0 || maxDailyBound > 0)) {
         details.push({
           field: 'dose',
-          prescribedValue: `${comparableDose}${comparableUnitLabel}`,
-          referenceValue: `${minBound}-${maxBound}${comparableUnitLabel}`,
-          rationale: `Prescribed dose ${comparableDose}${comparableUnitLabel} is within safe therapeutic bounds.`
+          prescribedValue: `${formatDoseNumber(singleDoseComparable)} ${comparableUnitLabel} (${formatDoseNumber(dailyDoseComparable)} ${comparableUnitLabel}/day)`,
+          referenceValue: `${minBound > 0 ? `${formatDoseNumber(minBound)}-` : ''}${maxBound > 0 ? formatDoseNumber(maxBound) : ''}${comparableUnitLabel}${maxDailyBound > 0 ? ` · Max ${formatDoseNumber(maxDailyBound)} ${comparableUnitLabel}/day` : ''}`,
+          rationale: `Prescribed dose and calculated daily total are within safe formulary bounds.`
         });
       }
     }
@@ -543,11 +675,74 @@ export function screenMedicationItem(
     }
   }
 
-  // --- Step 3: Quantity Calculation Check (Dos x Freq x DispensedDays vs DispensedQty) ---
+  // --- Step 2B: Screening Rules (Tablet/Capsule Increments & Custom Rules) ---
+  const doseUnitUpper = (med.doseUnit || '').toUpperCase();
+  if (ORAL_SOLID_DOSE_UNITS.has(doseUnitUpper) && med.doseValue > 0 && !Number.isNaN(med.doseValue)) {
+    const matchingIncRule = jiaDraftRules.find(
+      (r) =>
+        r.ruleType === 'increment' &&
+        (r.drugKeyword === 'ALL' || drugUpper.includes(r.drugKeyword))
+    );
+
+    const explicitIncrements = matchingIncRule?.allowedIncrements;
+    let isValidFraction = true;
+    if (explicitIncrements && explicitIncrements.length > 0) {
+      const fractionalPart = Number((med.doseValue % 1).toFixed(4));
+      isValidFraction =
+        explicitIncrements.some((inc) => Math.abs(inc - med.doseValue) <= 0.001) ||
+        (fractionalPart === 0) ||
+        explicitIncrements.some((inc) => Math.abs(inc - fractionalPart) <= 0.001);
+    } else {
+      // Standard tablet/capsule rule: multiples of 0.25 (e.g. 0.25, 0.5, 1, 1.25, 1.5, 2; reject 1.99)
+      isValidFraction = Math.abs(med.doseValue * 4 - Math.round(med.doseValue * 4)) <= 0.001;
+    }
+
+    if (
+      !isValidFraction &&
+      !isExcepted(med.drugName, 'Screening Rule') &&
+      !isExcepted(med.drugName, 'Definite Rule (jia draft)')
+    ) {
+      findings.push({
+        outcome: 'KNOWN_ERROR_PATTERN',
+        jenisKesalahan: 'Screening Rule',
+        keterangan: `Invalid tablet/capsule fraction: Prescribed ${med.doseValue} ${med.doseUnit} — use standard increments (e.g. 0.5, 1, 1.25, 1.5, 2).`,
+        details: [{
+          field: 'definite_rule',
+          prescribedValue: `${med.doseValue} ${med.doseUnit}`,
+          referenceValue: matchingIncRule?.correctGuidance || 'Acceptable increments: 0.25, 0.5, 1, 1.25, 1.5, 2...',
+          rationale: matchingIncRule?.notes || `Non-standard decimal (${med.doseValue} ${med.doseUnit}) violates screening rules tablet increment check.`
+        }]
+      });
+    }
+  }
+
+  for (const jRule of jiaDraftRules) {
+    if (jRule.ruleType !== 'forbidden_pattern' || !jRule.wrongPattern) continue;
+    if (jRule.drugKeyword !== 'ALL' && !drugUpper.includes(jRule.drugKeyword)) continue;
+    const regex = new RegExp(jRule.wrongPattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+    if (
+      regex.test(med.rawLine) &&
+      !isExcepted(med.drugName, 'Screening Rule') &&
+      !isExcepted(med.drugName, 'Definite Rule (jia draft)')
+    ) {
+      findings.push({
+        outcome: 'KNOWN_ERROR_PATTERN',
+        jenisKesalahan: 'Screening Rule',
+        keterangan: `Screening rule matched: '${jRule.wrongPattern}' — ${jRule.correctGuidance || jRule.notes || 'Verify order'}.`,
+        details: [{
+          field: 'definite_rule',
+          prescribedValue: med.rawLine,
+          referenceValue: jRule.correctGuidance || 'screening rules',
+          rationale: jRule.notes || 'Matched custom rule in screening rules tab.'
+        }]
+      });
+    }
+  }
+
+  // --- Step 3: Quantity Calculation Check (with 5-day inpatient supply default) ---
   const isSelfFunded =
     (med.kategori || '').toUpperCase() === 'SF' ||
     /\(SF\)/i.test(med.drugName);
-  const doseUnitUpper = (med.doseUnit || '').toUpperCase();
   const isCountableOrder = COUNTABLE_DISPENSE_UNITS.has(doseUnitUpper);
   const isContainerOrTopical =
     CONTAINER_OR_TOPICAL_KEYWORDS.test(med.drugName) ||
@@ -567,9 +762,17 @@ export function screenMedicationItem(
       med.dispensedDays && med.dispensedDays > 0 ? med.dispensedDays : med.durationValue;
     const expectedQty = med.doseValue * med.freqTimes * effectiveDays;
     const roundedExpected = Math.ceil(expectedQty);
+
+    // Inpatient orders normally supply 5 days by default even when total prescription duration differs
+    const inpatient5DayQty = med.doseValue * med.freqTimes * INPATIENT_DEFAULT_SUPPLY_DAYS;
+    const matchesInpatient5Day =
+      Math.abs(inpatient5DayQty - med.dispensedQty) <= Math.max(1, inpatient5DayQty * 0.05) ||
+      Math.abs(Math.ceil(inpatient5DayQty) - med.dispensedQty) <= 0.01;
+
     const matchesExactOrRounded =
       Math.abs(expectedQty - med.dispensedQty) <= Math.max(1, expectedQty * 0.05) ||
-      Math.abs(roundedExpected - med.dispensedQty) <= 0.01;
+      Math.abs(roundedExpected - med.dispensedQty) <= 0.01 ||
+      matchesInpatient5Day;
 
     if (!matchesExactOrRounded) {
       const jenis = 'Transcription Errors';
@@ -577,7 +780,7 @@ export function screenMedicationItem(
         findings.push({
           outcome: 'UNUSUAL',
           jenisKesalahan: jenis,
-          keterangan: `Quantity discrepancy: Expected ${expectedQty} ${med.doseUnit} (Dose ${med.doseValue} x Freq ${med.freqTimes} x ${effectiveDays} Days), but dispensed ${med.dispensedQty}`,
+          keterangan: `Quantity discrepancy: Expected ${expectedQty} ${med.doseUnit} (Dose ${med.doseValue} x Freq ${med.freqTimes} x ${effectiveDays} Days, or ${inpatient5DayQty} for 5-day inpatient supply), but dispensed ${med.dispensedQty}`,
           details: [{
             field: 'quantity',
             prescribedValue: `Dispensed: ${med.dispensedQty} ${med.doseUnit}`,
@@ -606,6 +809,8 @@ export function screenMedicationItem(
     findings,
     matchedReference: matchedRef,
     matchedRule,
+    drugClass,
+    commonDoseSummary,
   };
 }
 
@@ -616,13 +821,14 @@ export function screenFullPrescription(
   text: string,
   formulary: FormularyReference[],
   knownErrors: KnownErrorRule[],
-  exceptions: ReviewedException[]
+  exceptions: ReviewedException[],
+  jiaDraftRules: JiaDraftRule[] = []
 ): ScreenedPrescriptionResult {
   const patient = parsePatientHeader(text);
   const medItems = parseMedicationLines(text);
 
   const itemResults: ScreenedItemResult[] = medItems.map(med => 
-    screenMedicationItem(med, patient, formulary, knownErrors, exceptions)
+    screenMedicationItem(med, patient, formulary, knownErrors, exceptions, jiaDraftRules)
   );
 
   // Check duplicate medications across the same prescription (by normalized drug name)
@@ -723,15 +929,16 @@ export function screenBatchPrescriptions(
   text: string,
   formulary: FormularyReference[],
   knownErrors: KnownErrorRule[],
-  exceptions: ReviewedException[]
+  exceptions: ReviewedException[],
+  jiaDraftRules: JiaDraftRule[] = []
 ): ScreenedPrescriptionResult[] {
   const blocks = splitPrescriptionBlocks(text);
   const results = blocks
-    .map((block) => screenFullPrescription(block, formulary, knownErrors, exceptions))
+    .map((block) => screenFullPrescription(block, formulary, knownErrors, exceptions, jiaDraftRules))
     .filter((res) => res.items.length > 0);
 
   if (results.length === 0) {
-    return [screenFullPrescription(text, formulary, knownErrors, exceptions)];
+    return [screenFullPrescription(text, formulary, knownErrors, exceptions, jiaDraftRules)];
   }
   return results;
 }

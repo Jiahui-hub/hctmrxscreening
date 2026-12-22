@@ -4,7 +4,6 @@ import {
   Plus,
   Download,
   RefreshCw,
-  SlidersHorizontal,
   Trash2,
   Edit3,
   X,
@@ -12,7 +11,9 @@ import {
 } from 'lucide-react';
 import {
   AppTab,
+  DrugClassTag,
   FormularyReference,
+  JiaDraftRule,
   KnownErrorAttribute,
   KnownErrorFlagType,
   KnownErrorRule,
@@ -24,13 +25,21 @@ import {
   exportFormularyToExcel,
   exportKnownErrorsToExcel,
 } from '../utils/excelExporter';
-import { normalizeDrugName } from '../utils/screeningEngine';
+import { normalizeDrugName, shortenDrugDisplayName } from '../utils/screeningEngine';
+
+const CLASS_STYLES: Record<DrugClassTag, { label: string; dot: string; text: string }> = {
+  Extemp: { label: 'Extemp', dot: 'bg-blue-600', text: 'text-blue-700' },
+  Floorstock: { label: 'Floorstock', dot: 'bg-rose-600', text: 'text-rose-700' },
+  CDR: { label: 'CDR', dot: 'bg-slate-500', text: 'text-slate-700' },
+  DDA: { label: 'DDA', dot: 'bg-amber-500', text: 'text-amber-700' },
+};
 
 interface KnowledgeBaseViewProps {
   formulary: FormularyReference[];
   setFormulary: React.Dispatch<React.SetStateAction<FormularyReference[]>>;
   knownErrors: KnownErrorRule[];
   setKnownErrors: React.Dispatch<React.SetStateAction<KnownErrorRule[]>>;
+  jiaDraftRules: JiaDraftRule[];
   exceptions: ReviewedException[];
   setExceptions: React.Dispatch<React.SetStateAction<ReviewedException[]>>;
   syncState: SheetSyncState;
@@ -39,19 +48,19 @@ interface KnowledgeBaseViewProps {
   onNavigateToTab: (tab: AppTab) => void;
 }
 
-type KnowledgeSection = 'database' | 'errors' | 'exceptions';
+type KnowledgeSection = 'database' | 'errors' | 'jiaDraft' | 'exceptions';
 
 export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
   formulary,
   setFormulary,
   knownErrors,
   setKnownErrors,
+  jiaDraftRules,
   exceptions,
   setExceptions,
   syncState,
   config,
   onSyncNow,
-  onNavigateToTab,
 }) => {
   const [section, setSection] = useState<KnowledgeSection>('database');
   const [searchQuery, setSearchQuery] = useState('');
@@ -64,6 +73,7 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
     drugName: '',
     minDose: 0,
     maxDose: 0,
+    maxDailyDose: 0,
     doseUnit: 'MG',
     allowedFrequencies: 'OD, BD',
     maxDurationDays: 30,
@@ -117,12 +127,20 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
       ex.reason.toLowerCase().includes(searchQuery.toLowerCase())
   );
 
+  const filteredJiaRules = jiaDraftRules.filter(
+    (r) =>
+      r.drugKeyword.toLowerCase().includes(searchQuery.toLowerCase()) ||
+      (r.notes || '').toLowerCase().includes(searchQuery.toLowerCase()) ||
+      (r.correctGuidance || '').toLowerCase().includes(searchQuery.toLowerCase())
+  );
+
   const openAddRef = () => {
     setEditingRef(null);
     setRefForm({
       drugName: '',
       minDose: 0,
       maxDose: 0,
+      maxDailyDose: 0,
       doseUnit: 'MG',
       allowedFrequencies: 'OD, BD',
       maxDurationDays: 30,
@@ -139,6 +157,7 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
       drugName: ref.drugName,
       minDose: ref.minDose,
       maxDose: ref.maxDose,
+      maxDailyDose: ref.maxDailyDose || 0,
       doseUnit: ref.doseUnit,
       allowedFrequencies: (ref.allowedFrequencies || []).join(', '),
       maxDurationDays: ref.maxDurationDays,
@@ -167,6 +186,7 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
                 normalizedName: normalizeDrugName(refForm.drugName),
                 minDose: Number(refForm.minDose) || 0,
                 maxDose: Number(refForm.maxDose) || 0,
+                maxDailyDose: Number(refForm.maxDailyDose) > 0 ? Number(refForm.maxDailyDose) : undefined,
                 doseUnit: refForm.doseUnit.toUpperCase(),
                 allowedFrequencies: freqs,
                 maxDurationDays: Number(refForm.maxDurationDays) || 30,
@@ -185,6 +205,7 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
           normalizedName: normalizeDrugName(refForm.drugName),
           minDose: Number(refForm.minDose) || 0,
           maxDose: Number(refForm.maxDose) || 0,
+          maxDailyDose: Number(refForm.maxDailyDose) > 0 ? Number(refForm.maxDailyDose) : undefined,
           doseUnit: refForm.doseUnit.toUpperCase(),
           doseType: 'single',
           allowedFrequencies: freqs,
@@ -320,31 +341,27 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
           <div className="flex items-center gap-2 text-slate-700">
             <Info className="w-4 h-4 text-slate-500 shrink-0" />
             <span>
-              Synced read-only from Google Sheet tabs{' '}
+              Synced live from Google Sheet tabs{' '}
               <code className="font-mono font-semibold text-slate-900">
                 {config.databaseTabName}
-              </code>{' '}
-              and{' '}
+              </code>
+              ,{' '}
               <code className="font-mono font-semibold text-slate-900">
                 {config.errorsTabName}
               </code>
-              . Edit rows directly in Google Sheets, then click Refresh.
+              , and{' '}
+              <code className="font-mono font-semibold text-slate-900">
+                {config.screeningRulesTabName}
+              </code>
+              . Update rows in Google Sheets and click Refresh.
             </span>
           </div>
-          <button
-            type="button"
-            onClick={() => onNavigateToTab('settings')}
-            className="inline-flex items-center gap-1 font-semibold text-slate-900 hover:underline cursor-pointer"
-          >
-            <SlidersHorizontal className="w-3.5 h-3.5" />
-            <span>Sheet Settings</span>
-          </button>
         </div>
       )}
 
       {/* Segmented Section Switcher & Search */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div className="inline-flex items-center gap-1 p-1 bg-slate-200/70 rounded-lg self-start">
+        <div className="inline-flex flex-wrap items-center gap-1 p-1 bg-slate-200/70 rounded-lg self-start">
           <button
             type="button"
             onClick={() => {
@@ -357,7 +374,7 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
                 : 'text-slate-600 hover:text-slate-900'
             }`}
           >
-            Drug Database ({formulary.length})
+            HCTM Formulary ({formulary.length})
           </button>
           <button
             type="button"
@@ -371,7 +388,21 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
                 : 'text-slate-600 hover:text-slate-900'
             }`}
           >
-            Medication Errors ({knownErrors.length})
+            Common Errors ({knownErrors.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setSection('jiaDraft');
+              setSearchQuery('');
+            }}
+            className={`px-3.5 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+              section === 'jiaDraft'
+                ? 'bg-white text-slate-900 shadow-2xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Screening Rules ({jiaDraftRules.length})
           </button>
           <button
             type="button"
@@ -424,13 +455,15 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse text-xs">
               <thead>
-                <tr className="bg-slate-50 text-slate-600 font-semibold border-b border-slate-200">
+                <tr className="bg-slate-50 text-slate-600 font-semibold border-b border-slate-200 whitespace-nowrap">
                   <th className="py-2.5 px-4">Drug Name</th>
-                  <th className="py-2.5 px-4 text-right">Min Dose</th>
-                  <th className="py-2.5 px-4 text-right">Max Dose</th>
-                  <th className="py-2.5 px-4">Allowed Freq</th>
-                  <th className="py-2.5 px-4 text-right">Max Days</th>
-                  <th className="py-2.5 px-4">Cat</th>
+                  <th className="py-2.5 px-3">Class</th>
+                  <th className="py-2.5 px-3 text-right">Min Dose</th>
+                  <th className="py-2.5 px-3 text-right">Max Dose</th>
+                  <th className="py-2.5 px-3 text-right">Max/Day</th>
+                  <th className="py-2.5 px-3">Allowed Freq</th>
+                  <th className="py-2.5 px-3 text-right">Max Days</th>
+                  <th className="py-2.5 px-3">Cat</th>
                   <th className="py-2.5 px-4">Indication / Notes</th>
                   {!isSheetReadOnly && <th className="py-2.5 px-4 text-right">Actions</th>}
                 </tr>
@@ -439,7 +472,7 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
                 {syncState.status === 'syncing' ? (
                   Array.from({ length: 4 }).map((_, idx) => (
                     <tr key={idx}>
-                      <td colSpan={isSheetReadOnly ? 7 : 8} className="py-3 px-4">
+                      <td colSpan={isSheetReadOnly ? 9 : 10} className="py-3 px-4">
                         <div className="h-4 bg-slate-100 rounded animate-pulse" />
                       </td>
                     </tr>
@@ -447,59 +480,87 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
                 ) : filteredFormulary.length === 0 ? (
                   <tr>
                     <td
-                      colSpan={isSheetReadOnly ? 7 : 8}
+                      colSpan={isSheetReadOnly ? 9 : 10}
                       className="py-10 text-center text-slate-500"
                     >
                       No formulary entries match your search.
                     </td>
                   </tr>
                 ) : (
-                  filteredFormulary.map((item) => (
-                    <tr key={item.id} className="hover:bg-slate-50/70">
-                      <td className="py-2.5 px-4 font-semibold text-slate-900">
-                        {item.drugName}
-                      </td>
-                      <td className="py-2.5 px-4 text-right font-mono tabular-nums">
-                        {item.minDose} {item.doseUnit}
-                      </td>
-                      <td className="py-2.5 px-4 text-right font-mono tabular-nums">
-                        {item.maxDose} {item.doseUnit}
-                      </td>
-                      <td className="py-2.5 px-4 font-mono">
-                        {(item.allowedFrequencies || []).join(', ')}
-                      </td>
-                      <td className="py-2.5 px-4 text-right font-mono tabular-nums">
-                        {item.maxDurationDays}
-                      </td>
-                      <td className="py-2.5 px-4 text-slate-600">{item.category}</td>
-                      <td className="py-2.5 px-4 text-slate-600 max-w-xs truncate">
-                        {item.indication}
-                        {item.notes ? ` · ${item.notes}` : ''}
-                      </td>
-                      {!isSheetReadOnly && (
-                        <td className="py-2.5 px-4 text-right whitespace-nowrap">
-                          <button
-                            type="button"
-                            onClick={() => openEditRef(item)}
-                            className="p-1 text-slate-500 hover:text-slate-900 cursor-pointer"
-                            aria-label={`Edit ${item.drugName}`}
-                          >
-                            <Edit3 className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setFormulary((prev) => prev.filter((f) => f.id !== item.id))
-                            }
-                            className="p-1 text-slate-500 hover:text-rose-600 ml-1 cursor-pointer"
-                            aria-label={`Delete ${item.drugName}`}
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
+                  filteredFormulary.map((item) => {
+                    const cls = item.drugClass ? CLASS_STYLES[item.drugClass] : null;
+                    const maxDailyDisplay =
+                      item.maxDailyDose && item.maxDailyDose > 0
+                        ? `${item.maxDailyDose} ${item.doseUnit}`
+                        : item.doseType === 'daily_total' && item.maxDose > 0
+                        ? `${item.maxDose} ${item.doseUnit}`
+                        : '—';
+                    return (
+                      <tr key={item.id} className="hover:bg-slate-50/70">
+                        <td
+                          className="py-2 px-4 font-semibold text-slate-900 whitespace-nowrap max-w-[300px] truncate"
+                          title={item.drugName}
+                        >
+                          {shortenDrugDisplayName(item.drugName)}
                         </td>
-                      )}
-                    </tr>
-                  ))
+                        <td className="py-2 px-3 whitespace-nowrap">
+                          {cls ? (
+                            <span className={`inline-flex items-center gap-1.5 font-semibold ${cls.text}`}>
+                              <span className={`w-2 h-2 rounded-full ${cls.dot}`} />
+                              <span>{cls.label}</span>
+                            </span>
+                          ) : (
+                            <span className="text-slate-400">—</span>
+                          )}
+                        </td>
+                        <td className="py-2 px-3 text-right font-mono tabular-nums whitespace-nowrap">
+                          {item.minDose > 0 ? `${item.minDose} ${item.doseUnit}` : '—'}
+                        </td>
+                        <td className="py-2 px-3 text-right font-mono tabular-nums whitespace-nowrap">
+                          {item.maxDose > 0 ? `${item.maxDose} ${item.doseUnit}` : '—'}
+                        </td>
+                        <td className="py-2 px-3 text-right font-mono tabular-nums whitespace-nowrap text-slate-700 font-medium">
+                          {maxDailyDisplay}
+                        </td>
+                        <td className="py-2 px-3 font-mono whitespace-nowrap">
+                          {(item.allowedFrequencies || []).join(', ') || 'Any'}
+                        </td>
+                        <td className="py-2 px-3 text-right font-mono tabular-nums whitespace-nowrap">
+                          {item.maxDurationDays > 0 ? item.maxDurationDays : '—'}
+                        </td>
+                        <td className="py-2 px-3 text-slate-600 whitespace-nowrap">{item.category}</td>
+                        <td
+                          className="py-2 px-4 text-slate-600 max-w-[260px] truncate whitespace-nowrap"
+                          title={`${item.indication}${item.notes ? ` · ${item.notes}` : ''}`}
+                        >
+                          {item.indication}
+                          {item.notes ? ` · ${item.notes}` : ''}
+                        </td>
+                        {!isSheetReadOnly && (
+                          <td className="py-2 px-4 text-right whitespace-nowrap">
+                            <button
+                              type="button"
+                              onClick={() => openEditRef(item)}
+                              className="p-1 text-slate-500 hover:text-slate-900 cursor-pointer"
+                              aria-label={`Edit ${item.drugName}`}
+                            >
+                              <Edit3 className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setFormulary((prev) => prev.filter((f) => f.id !== item.id))
+                              }
+                              className="p-1 text-slate-500 hover:text-rose-600 ml-1 cursor-pointer"
+                              aria-label={`Delete ${item.drugName}`}
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </td>
+                        )}
+                      </tr>
+                    );
+                  })
                 )}
               </tbody>
             </table>
@@ -573,6 +634,51 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
                           </button>
                         </td>
                       )}
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {section === 'jiaDraft' && (
+        <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="bg-slate-50 text-slate-600 font-semibold border-b border-slate-200 whitespace-nowrap">
+                  <th className="py-2.5 px-4">Drug / Scope</th>
+                  <th className="py-2.5 px-4">Form</th>
+                  <th className="py-2.5 px-4">Rule Type</th>
+                  <th className="py-2.5 px-4">Acceptable / Pattern</th>
+                  <th className="py-2.5 px-4">Guidance / Notes</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200 text-slate-800">
+                {filteredJiaRules.length === 0 ? (
+                  <tr>
+                    <td colSpan={5} className="py-10 text-center text-slate-500">
+                      No rules loaded from <code className="font-mono">{config.screeningRulesTabName}</code> yet. Standard 0.25 tablet/capsule increment rules remain active automatically.
+                    </td>
+                  </tr>
+                ) : (
+                  filteredJiaRules.map((rule) => (
+                    <tr key={rule.id} className="hover:bg-slate-50/70">
+                      <td className="py-2 px-4 font-semibold text-slate-900 whitespace-nowrap">
+                        {rule.drugKeyword}
+                      </td>
+                      <td className="py-2 px-4 font-mono whitespace-nowrap">{rule.formScope}</td>
+                      <td className="py-2 px-4 whitespace-nowrap">{rule.ruleType}</td>
+                      <td className="py-2 px-4 font-mono whitespace-nowrap">
+                        {rule.allowedIncrements
+                          ? rule.allowedIncrements.join(', ')
+                          : rule.wrongPattern || '—'}
+                      </td>
+                      <td className="py-2 px-4 text-slate-600 truncate max-w-md whitespace-nowrap">
+                        {rule.correctGuidance || rule.notes || '—'}
+                      </td>
                     </tr>
                   ))
                 )}
@@ -682,6 +788,19 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
                   step="any"
                   value={refForm.maxDose}
                   onChange={(e) => setRefForm((p) => ({ ...p, maxDose: Number(e.target.value) }))}
+                  className="w-full px-3 py-2 border border-slate-300 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block font-medium text-slate-700 mb-1">Max Daily Dose (/day)</label>
+                <input
+                  type="number"
+                  step="any"
+                  value={refForm.maxDailyDose}
+                  onChange={(e) =>
+                    setRefForm((p) => ({ ...p, maxDailyDose: Number(e.target.value) }))
+                  }
+                  placeholder="Optional (dose × freq)"
                   className="w-full px-3 py-2 border border-slate-300 rounded-lg"
                 />
               </div>

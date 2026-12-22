@@ -12,20 +12,53 @@ export type ScreeningOutcomeType =
 
 export type DoseType = 'single' | 'daily_total';
 
+export type DrugClassTag = 'Extemp' | 'Floorstock' | 'CDR' | 'DDA';
+
 export interface FormularyReference {
   id: string;
   drugName: string;
   normalizedName: string;
   minDose: number;
   maxDose: number;
+  maxDailyDose?: number;
   doseUnit: string;
   doseType: DoseType;
   allowedFrequencies: string[];
   maxDurationDays: number;
   category: string;
   indication: string;
+  commonDose?: string;
+  drugClass?: DrugClassTag | null;
   notes?: string;
   updatedAt?: string;
+}
+
+export interface JiaDraftRule {
+  id: string;
+  drugKeyword: string;
+  formScope: string;
+  ruleType: 'increment' | 'forbidden_pattern' | 'note';
+  allowedIncrements?: number[];
+  stepIncrement?: number;
+  wrongPattern?: string;
+  correctGuidance?: string;
+  notes?: string;
+}
+
+export interface LoggedMedicationError {
+  id: string;
+  date: string;
+  rn: string;
+  patientName: string;
+  ward: string;
+  drugName: string;
+  prescribedRegimen: string;
+  outcome: ScreeningOutcomeType;
+  errorType: string;
+  details: string;
+  commonDose?: string;
+  drugClass?: DrugClassTag | null;
+  pharmacistDecision?: string;
 }
 
 export type KnownErrorFlagType = 'Item' | 'Sentence';
@@ -68,7 +101,7 @@ export interface PrescriptionPatient {
 }
 
 export interface FindingDetail {
-  field: 'dose' | 'frequency' | 'duration' | 'quantity' | 'known_error' | 'uninterpretable' | 'match';
+  field: 'dose' | 'frequency' | 'duration' | 'quantity' | 'known_error' | 'uninterpretable' | 'match' | 'definite_rule' | 'drug_class';
   prescribedValue: string;
   referenceValue?: string;
   rationale: string;
@@ -87,6 +120,8 @@ export interface ScreenedItemResult {
   findings: ScreeningFinding[];
   matchedReference?: FormularyReference | null;
   matchedRule?: KnownErrorRule | null;
+  drugClass?: DrugClassTag | null;
+  commonDoseSummary?: string | null;
   pharmacistDecision?: 'Confirmed' | 'Accepted' | 'Rejected' | 'Modified' | 'Pending' | string;
   pharmacistNotes?: string;
 }
@@ -124,12 +159,14 @@ export interface FormularyColumnMapping {
   drugName: string;
   minDose: string;
   maxDose: string;
+  maxDailyDose: string;
   doseUnit: string;
   doseType: string;
   allowedFrequencies: string;
   maxDurationDays: string;
   category: string;
   indication: string;
+  commonDose: string;
   notes: string;
 }
 
@@ -148,6 +185,8 @@ export interface SheetConnectionConfig {
   webAppUrl: string;
   databaseTabName: string;
   errorsTabName: string;
+  screeningRulesTabName: string;
+  loggedErrorsTabName: string;
   exceptionsTabName: string;
   autoSyncOnLoad: boolean;
   formularyMapping: FormularyColumnMapping;
@@ -165,4 +204,7 @@ export interface SheetSyncState {
   errorsHeaders: string[];
   rawDatabaseRows: Record<string, unknown>[];
   rawErrorRows: Record<string, unknown>[];
+  screeningRulesCount?: number;
+  loggedErrorsCount?: number;
+  isLockedUrl?: boolean;
 }

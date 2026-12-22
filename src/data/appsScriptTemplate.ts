@@ -17,8 +17,10 @@ const CONFIG = {
   PRESCRIPTION_SOURCE_FOLDER_ID: '1_UW_D-mqvC_0ZaXw5Vrxs239Ek-reUYg',
   PROCESSED_FOLDER_NAME: 'Processed_PDFs',
   OUTPUT_SHEET_NAME: 'Screening Statistics',
-  FORMULARY_SHEET_NAME: 'database',
-  COMMON_ERRORS_SHEET_NAME: 'medication error',
+  FORMULARY_SHEET_NAME: 'hctm formulary',
+  COMMON_ERRORS_SHEET_NAME: 'common errors',
+  SCREENING_RULES_SHEET_NAME: 'screening rules',
+  LOGGED_ERRORS_SHEET_NAME: 'medication errors',
   EXCEPTIONS_SHEET_NAME: 'Reviewed Exceptions',
 };
 
@@ -39,7 +41,7 @@ const JENIS_KESALAHAN_OPTIONS = [
 ];
 
 // ----------------------------------------------------------------------------
-// READ-ONLY WEB APP BRIDGE (FOR WEB INTERFACE & VERCEL DEPLOYMENT)
+// WEB APP BRIDGE (FOR WEB INTERFACE & VERCEL DEPLOYMENT)
 // Deploy via: Deploy > New deployment > Web app > Execute as: Me > Anyone
 // ----------------------------------------------------------------------------
 
@@ -48,24 +50,128 @@ function doGet(e) {
     const ss = SpreadsheetApp.getActiveSpreadsheet();
     const params = (e && e.parameter) ? e.parameter : {};
 
-    const dbTabReq = (params.databaseTab || CONFIG.FORMULARY_SHEET_NAME || 'database').trim();
-    const errTabReq = (params.errorsTab || CONFIG.COMMON_ERRORS_SHEET_NAME || 'medication error').trim();
+    const dbTabReq = (params.databaseTab || CONFIG.FORMULARY_SHEET_NAME || 'hctm formulary').trim();
+    const errTabReq = (params.errorsTab || CONFIG.COMMON_ERRORS_SHEET_NAME || 'common errors').trim();
+    const rulesTabReq = (params.screeningRulesTab || params.jiaDraftTab || CONFIG.SCREENING_RULES_SHEET_NAME || 'screening rules').trim();
+    const logTabReq = (params.loggedErrorsTab || CONFIG.LOGGED_ERRORS_SHEET_NAME || 'medication errors').trim();
     const exTabReq = (params.exceptionsTab || CONFIG.EXCEPTIONS_SHEET_NAME || 'Reviewed Exceptions').trim();
 
     const availableTabs = ss.getSheets().map(function(s) { return s.getName(); });
+    let rulesTabData = readTabAsObjects_(ss, rulesTabReq, false);
+    if (!rulesTabData.found && rulesTabReq.toLowerCase() === 'screening rules') {
+      const legacyRules = readTabAsObjects_(ss, 'jia draft', false);
+      if (legacyRules.found) rulesTabData = legacyRules;
+    }
 
     const payload = {
       ok: true,
       sheetTitle: ss.getName(),
       availableTabs: availableTabs,
-      database: readTabAsObjects_(ss, dbTabReq),
-      medicationErrors: readTabAsObjects_(ss, errTabReq),
-      exceptions: readTabAsObjects_(ss, exTabReq),
+      database: readTabAsObjects_(ss, dbTabReq, true),
+      medicationErrors: readTabAsObjects_(ss, errTabReq, false),
+      screeningRules: rulesTabData,
+      jiaDraft: rulesTabData,
+      loggedErrors: readTabAsObjects_(ss, logTabReq, false),
+      exceptions: readTabAsObjects_(ss, exTabReq, false),
       syncedAt: new Date().toISOString()
     };
 
     return ContentService
       .createTextOutput(JSON.stringify(payload))
+      .setMimeType(ContentService.MimeType.JSON);
+  } catch (err) {
+    return ContentService
+      .createTextOutput(JSON.stringify({
+        ok: false,
+        error: err && err.message ? err.message : String(err)
+      }))
+      .setMimeType(ContentService.MimeType.JSON);
+  }
+}
+
+function doPost(e) {
+  try {
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const rawBody = (e && e.postData && e.postData.contents) ? e.postData.contents : '{}';
+    const body = JSON.parse(rawBody);
+
+    if (body.action === 'logErrors') {
+      const targetName = (body.tabName || CONFIG.LOGGED_ERRORS_SHEET_NAME || 'medication errors').trim();
+      let sheet = findSheetFlexible_(ss, targetName);
+      if (!sheet) {
+        sheet = ss.insertSheet(targetName);
+      }
+
+      const headers = [
+        'Date', 'RN', 'Patient_Name', 'Ward', 'Drug_Name', 'Regimen',
+        'Outcome', 'Error_Type', 'Details', 'Common_Dose', 'Class', 'Decision', 'Logged_At'
+      ];
+      if (sheet.getLastRow() === 0) {
+        sheet.appendRow(headers);
+        sheet.setFrozenRows(1);
+      }
+
+      const existingValues = sheet.getDataRange().getDisplayValues();
+      const existingKeys = new Set();
+      for (var i = 1; i < existingValues.length; i++) {
+        var er = existingValues[i];
+        var key = [
+          String(er[0] || '').trim(),
+          String(er[1] || '').trim(),
+          String(er[4] || '').trim().toUpperCase(),
+          String(er[7] || '').trim().toUpperCase()
+        ].join('|');
+        existingKeys.add(key);
+      }
+
+      const incoming = Array.isArray(body.rows) ? body.rows : [];
+      const toAppend = [];
+      const nowIso = new Date().toISOString();
+
+      for (var j = 0; j < incoming.length; j++) {
+        var item = incoming[j] || {};
+        var dateStr = String(item.date || '').trim();
+        var rnStr = String(item.rn || '').trim();
+        var drugStr = String(item.drugName || '').trim();
+        var errTypeStr = String(item.errorType || '').trim();
+        if (!drugStr) continue;
+
+        var rowKey = [dateStr, rnStr, drugStr.toUpperCase(), errTypeStr.toUpperCase()].join('|');
+        if (existingKeys.has(rowKey)) continue;
+        existingKeys.add(rowKey);
+
+        toAppend.push([
+          dateStr,
+          rnStr,
+          String(item.patientName || '').trim(),
+          String(item.ward || '').trim(),
+          drugStr,
+          String(item.prescribedRegimen || '').trim(),
+          String(item.outcome || '').trim(),
+          errTypeStr,
+          String(item.details || '').trim(),
+          String(item.commonDose || '').trim(),
+          String(item.drugClass || '').trim(),
+          String(item.pharmacistDecision || 'Pending').trim(),
+          nowIso
+        ]);
+      }
+
+      if (toAppend.length > 0) {
+        sheet.getRange(sheet.getLastRow() + 1, 1, toAppend.length, headers.length).setValues(toAppend);
+      }
+
+      return ContentService
+        .createTextOutput(JSON.stringify({
+          ok: true,
+          appended: toAppend.length,
+          totalRows: Math.max(0, sheet.getLastRow() - 1)
+        }))
+        .setMimeType(ContentService.MimeType.JSON);
+    }
+
+    return ContentService
+      .createTextOutput(JSON.stringify({ ok: false, error: 'Unsupported action' }))
       .setMimeType(ContentService.MimeType.JSON);
   } catch (err) {
     return ContentService
@@ -92,18 +198,39 @@ function findSheetFlexible_(ss, requestedName) {
   return null;
 }
 
-function readTabAsObjects_(ss, requestedName) {
+function pickRowBackground_(bgRow) {
+  if (!bgRow || !bgRow.length) return '';
+  var counts = {};
+  var bestHex = '';
+  var bestCount = 0;
+  for (var i = 0; i < bgRow.length; i++) {
+    var hex = String(bgRow[i] || '').trim().toLowerCase();
+    if (!hex || hex === '#ffffff' || hex === '#fff' || hex === 'white') continue;
+    counts[hex] = (counts[hex] || 0) + 1;
+    if (counts[hex] > bestCount) {
+      bestCount = counts[hex];
+      bestHex = hex;
+    }
+  }
+  return bestHex;
+}
+
+function readTabAsObjects_(ss, requestedName, includeRowColors) {
   const sheet = findSheetFlexible_(ss, requestedName);
   if (!sheet) {
     return { found: false, tabName: requestedName, headers: [], rows: [] };
   }
 
-  const values = sheet.getDataRange().getValues();
-  if (!values || values.length === 0) {
+  const range = sheet.getDataRange();
+  const displayValues = range.getDisplayValues();
+  const rawValues = range.getValues();
+  if (!displayValues || displayValues.length === 0) {
     return { found: true, tabName: sheet.getName(), headers: [], rows: [] };
   }
 
-  const rawHeaders = values[0];
+  const backgrounds = includeRowColors ? range.getBackgrounds() : null;
+
+  const rawHeaders = displayValues[0];
   const headers = [];
   for (var c = 0; c < rawHeaders.length; c++) {
     var h = String(rawHeaders[c] === null || rawHeaders[c] === undefined ? '' : rawHeaders[c]).trim();
@@ -111,22 +238,36 @@ function readTabAsObjects_(ss, requestedName) {
   }
 
   const rows = [];
-  for (var r = 1; r < values.length; r++) {
-    var rowArr = values[r];
+  for (var r = 1; r < displayValues.length; r++) {
+    var rowArr = displayValues[r];
+    var rawRow = rawValues[r] || [];
     var hasValue = false;
     var obj = {};
     for (var col = 0; col < headers.length; col++) {
+      var headerName = headers[col];
       var cell = rowArr[col];
+      var rawCell = rawRow[col];
       if (cell !== '' && cell !== null && cell !== undefined) {
         hasValue = true;
       }
-      if (cell instanceof Date) {
-        obj[headers[col]] = cell.toISOString().slice(0, 10);
-      } else {
-        obj[headers[col]] = cell === undefined || cell === null ? '' : cell;
+      // Recover numeric ranges (e.g. "2-3", "3-4") that Google Sheets auto-converts into Dates in frequency columns
+      if (rawCell instanceof Date && /freq|kekerapan|frekuensi/i.test(headerName)) {
+        var m = rawCell.getMonth() + 1;
+        var d = rawCell.getDate();
+        if (m >= 1 && m <= 6 && d >= 1 && d <= 6) {
+          obj[headerName] = Math.min(m, d) + '-' + Math.max(m, d);
+          continue;
+        }
       }
+      obj[headerName] = cell === undefined || cell === null ? '' : String(cell);
     }
     if (hasValue) {
+      if (backgrounds && backgrounds[r]) {
+        var rowBg = pickRowBackground_(backgrounds[r]);
+        if (rowBg) {
+          obj.__rowBg = rowBg;
+        }
+      }
       rows.push(obj);
     }
   }
