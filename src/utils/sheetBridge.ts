@@ -97,6 +97,8 @@ export function loadSheetConfig(): SheetConnectionConfig {
       formularyMapping: {
         ...EMPTY_FORMULARY_MAPPING,
         ...(parsed.formularyMapping || {}),
+        category: '',
+        indication: '',
       },
       errorsMapping: {
         ...EMPTY_ERRORS_MAPPING,
@@ -156,8 +158,11 @@ function findBestHeader(
 
 function isDailyDoseHeader(header: string): boolean {
   if (!header) return false;
-  return /(\/\s*day|per\s*day|daily|sehari|\/\s*24\s*h|24\s*hr|\bmdd\b|total\s*daily)/i.test(
-    header
+  return (
+    /^max[\s_]*dose$/i.test(header.trim()) ||
+    /(\/\s*day|per\s*day|daily|sehari|\/\s*24\s*h|24\s*hr|\bmdd\b|total\s*daily)/i.test(
+      header
+    )
   );
 }
 
@@ -165,86 +170,116 @@ export function autoDetectFormularyMapping(
   headers: string[],
   existing: FormularyColumnMapping
 ): FormularyColumnMapping {
-  const maxDailyDose = findBestHeader(
-    headers,
-    [
-      'max_daily_dose',
-      'max daily dose',
-      'maxdailydose',
-      'max dose per day',
-      'max dose/day',
-      'max dose / day',
-      'max_dose_per_day',
-      'max_dose_day',
-      'max/day',
-      'max per day',
-      'daily max',
-      'daily_max',
-      'daily max dose',
-      'maximum daily dose',
-      'max total daily dose',
-      'total daily dose',
-      'max daily',
-      'dos max sehari',
-      'dos maks sehari',
-      'max sehari',
-      'mdd',
-    ],
-    existing.maxDailyDose,
-    /(duration|days?|tempoh|supply)/i
-  );
+  const exactFind = (candidates: string[]): string => {
+    const map = new Map<string, string>();
+    headers.forEach((h) => map.set(normHeader(h), h));
+    for (const c of candidates) {
+      const hit = map.get(normHeader(c));
+      if (hit) return hit;
+    }
+    return '';
+  };
 
-  // Exclude duration/day-supply columns AND prevent matching a distinct maxDailyDose column when searching for single maxDose
-  const maxSingleExclude = /(duration|tempoh|supply|max\s*days?|days?\s*max|max_days?|unit)/i;
+  // Explicit exact matches for the user's HCTM Formulary schema override stale saved mappings
+  const exactDoseMin = exactFind(['Dose_min', 'dose min', 'min_dose', 'min dose']);
+  const exactDoseMax = exactFind(['Dose_max', 'dose max', 'max_single_dose', 'max single dose']);
+  const exactMaxDaily = exactFind([
+    'Max_Dose',
+    'max dose',
+    'max_daily_dose',
+    'max daily dose',
+    'max dose/day',
+    'max dose per day',
+    'max/day',
+    'daily max',
+    'mdd',
+  ]);
+  const exactDoseUnit = exactFind(['Dose_unit', 'dose unit', 'unit', 'units']);
+  const exactFreq = exactFind(['Frequency', 'allowed_freqs', 'allowed frequencies', 'freq', 'frekuensi', 'kekerapan']);
+  const exactNotes = exactFind(['notes (for screening)', 'notes for screening', 'notes', 'note', 'remarks', 'catatan']);
 
-  let maxDose = findBestHeader(
-    headers.filter((h) => h !== maxDailyDose),
-    [
-      'max_single_dose',
-      'max single dose',
-      'max_dose',
-      'max dose',
-      'maxdose',
-      'maximum dose',
-      'dos max',
-      'dos maks',
-      'max_dos',
-      'upper dose',
-      'max dose (mg)',
-      'max dose (g)',
-      'max dose (mcg)',
-      'max',
-    ],
-    existing.maxDose === maxDailyDose ? '' : existing.maxDose,
-    maxSingleExclude
-  );
+  const maxDailyDose =
+    exactMaxDaily ||
+    findBestHeader(
+      headers,
+      [
+        'max_dose',
+        'max dose',
+        'max_daily_dose',
+        'max daily dose',
+        'maxdailydose',
+        'max dose per day',
+        'max dose/day',
+        'max dose / day',
+        'max_dose_per_day',
+        'max_dose_day',
+        'max/day',
+        'max per day',
+        'daily max',
+        'daily_max',
+        'daily max dose',
+        'maximum daily dose',
+        'max total daily dose',
+        'total daily dose',
+        'max daily',
+        'dos max sehari',
+        'dos maks sehari',
+        'max sehari',
+        'mdd',
+      ],
+      existing.maxDailyDose,
+      /(duration|days?|tempoh|supply|dose[\s_]*max)/i
+    );
 
-  // Also ensure single maxDose doesn't accidentally point to a clearly non-dose column like "Max Days"
+  // Prevent maxDose (single upper dose) from stealing Max_Dose / maxDailyDose
+  const maxSingleExclude = /(duration|tempoh|supply|max\s*days?|days?\s*max|max_days?|unit|daily|per\s*day|\/\s*day)/i;
+  const maxSingleCandidates = headers.filter((h) => h !== maxDailyDose);
+
+  let maxDose =
+    (exactDoseMax && exactDoseMax !== maxDailyDose ? exactDoseMax : '') ||
+    findBestHeader(
+      maxSingleCandidates,
+      [
+        'dose_max',
+        'dose max',
+        'dosemax',
+        'max_single_dose',
+        'max single dose',
+        'maximum single dose',
+        'dos max',
+        'dos maks',
+        'max_dos',
+        'upper dose',
+      ],
+      existing.maxDose === maxDailyDose ? '' : existing.maxDose,
+      maxSingleExclude
+    );
+
   if (maxDose && /(duration|tempoh|supply|days?\b)/i.test(maxDose) && !/\/\s*day|per\s*day|daily/i.test(maxDose)) {
     maxDose = '';
   }
 
-  // If the user has only a single "Max Dose" column (and no separate daily column), still expose it cleanly
-  // while our mapper checks isDailyDoseHeader(maxDose) OR treats it as a daily cap when appropriate.
-  const minDose = findBestHeader(
-    headers,
-    [
-      'min_dose',
-      'min dose',
-      'mindose',
-      'min_single_dose',
-      'min single dose',
-      'minimum dose',
-      'dos min',
-      'starting dose',
-      'lower dose',
-      'min dose (mg)',
-      'min dose (g)',
-      'min',
-    ],
-    existing.minDose,
-    /(admin|amin|minute|duration|days?|tempoh|supply|age|weight|unit)/i
-  );
+  const minDose =
+    exactDoseMin ||
+    findBestHeader(
+      headers,
+      [
+        'dose_min',
+        'dose min',
+        'dosemin',
+        'min_dose',
+        'min dose',
+        'mindose',
+        'min_single_dose',
+        'min single dose',
+        'minimum dose',
+        'dos min',
+        'starting dose',
+        'lower dose',
+      ],
+      existing.minDose,
+      /(admin|amin|minute|duration|days?|tempoh|supply|age|weight|unit)/i
+    );
 
   return {
     drugName: findBestHeader(
@@ -255,82 +290,53 @@ export function autoDetectFormularyMapping(
     minDose,
     maxDose,
     maxDailyDose,
-    doseUnit: findBestHeader(
-      headers,
-      ['dose_unit', 'dose unit', 'doseunit', 'unit', 'units', 'unit dos'],
-      existing.doseUnit,
-      /(max\s*daily|duration|days?|freq)/i
-    ),
-    doseType: findBestHeader(
-      headers,
-      ['dose_type', 'dose type', 'dosetype', 'type', 'basis', 'dose basis'],
-      existing.doseType,
-      /(error|flag|drug)/i
-    ),
-    allowedFrequencies: findBestHeader(
-      headers,
-      [
-        'allowed_freqs',
-        'allowed_freq',
-        'allowed freq',
-        'allowed frequencies',
-        'allowed_frequencies',
-        'normal frequency',
-        'common frequency',
-        'usual frequency',
-        'dosing frequency',
-        'frequency',
-        'frequencies',
-        'freqs',
-        'freq',
-        'frekuensi',
-        'kekerapan',
-        'times per day',
-        'times/day',
-        'x/day',
-      ],
-      existing.allowedFrequencies,
-      /(error|wrong|max\s*dose|min\s*dose|duration|days?)/i
-    ),
-    maxDurationDays: findBestHeader(
-      headers,
-      ['max_duration_days', 'max duration (days)', 'max duration', 'max_duration', 'max days', 'max_days', 'duration', 'tempoh', 'days supply'],
-      existing.maxDurationDays,
-      /(max\s*dose|daily\s*dose|freq)/i
-    ),
-    category: findBestHeader(
-      headers,
-      ['category', 'kategori', 'cat', 'formulary category'],
-      existing.category,
-      /(error|class)/i
-    ),
-    indication: findBestHeader(
-      headers,
-      ['indication', 'indikasi', 'clinical indication', 'use'],
-      existing.indication
-    ),
-    commonDose: findBestHeader(
-      headers,
-      [
-        'common_dose',
-        'common dose',
-        'commondose',
-        'standard dose',
-        'usual dose',
-        'normal dose',
-        'typical dose',
-        'recommended dose',
-        'adult dose',
-        'dos biasa',
-        'common dosing',
-      ],
-      existing.commonDose
-    ),
-    notes: findBestHeader(
-      headers,
-      ['notes', 'note', 'remarks', 'catatan', 'clinical notes', 'remark', 'comment'],
-      existing.notes
-    ),
+    doseUnit:
+      exactDoseUnit ||
+      findBestHeader(
+        headers,
+        ['dose_unit', 'dose unit', 'doseunit', 'unit', 'units', 'unit dos'],
+        existing.doseUnit,
+        /(max\s*daily|duration|days?|freq)/i
+      ),
+    doseType: '',
+    allowedFrequencies:
+      exactFreq ||
+      findBestHeader(
+        headers,
+        [
+          'frequency',
+          'frequencies',
+          'allowed_freqs',
+          'allowed_freq',
+          'allowed freq',
+          'allowed frequencies',
+          'allowed_frequencies',
+          'normal frequency',
+          'common frequency',
+          'usual frequency',
+          'dosing frequency',
+          'freqs',
+          'freq',
+          'frekuensi',
+          'kekerapan',
+          'times per day',
+          'times/day',
+          'x/day',
+        ],
+        existing.allowedFrequencies,
+        /(error|wrong|max\s*dose|min\s*dose|duration|days?)/i
+      ),
+    maxDurationDays: '',
+    category: '',
+    indication: '',
+    commonDose: '',
+    notes:
+      exactNotes ||
+      findBestHeader(
+        headers,
+        ['notes (for screening)', 'notes for screening', 'notes', 'note', 'remarks', 'catatan', 'clinical notes', 'remark', 'comment'],
+        existing.notes
+      ),
   };
 }
 
@@ -569,13 +575,27 @@ export function parseAllowedFrequencies(raw: string): string[] {
 }
 
 /**
- * Infers colour-coded drug class from Google Sheet row background hex:
- * Blue -> Extemp, Red -> Floorstock, Grey -> CDR, Yellow -> DDA
+ * Detects ONLY highlighted classes:
+ * Blue -> Extemp (extemporaneous / syrup available)
+ * Red  -> Floorstock
+ * Ignores Grey (CDR / cytotoxic) and Yellow (DDA).
  */
-export function detectDrugClassFromRow(row: Record<string, unknown>): DrugClassTag | null {
+export function detectDrugClassFromRow(
+  row: Record<string, unknown>,
+  notes = ''
+): DrugClassTag | null {
   const explicit = String(row['__drugClass'] || row['Class'] || row['drug_class'] || '').trim();
-  if (explicit === 'Extemp' || explicit === 'Floorstock' || explicit === 'CDR' || explicit === 'DDA') {
+  if (explicit === 'Extemp' || explicit === 'Floorstock') {
     return explicit;
+  }
+  if (explicit === 'CDR' || explicit === 'DDA') {
+    return null;
+  }
+
+  // Check explicit notes cues for extemporaneous or floorstock
+  if (notes) {
+    if (/\b(extemp|extemporaneous)\b/i.test(notes)) return 'Extemp';
+    if (/\b(floor\s*stock|ward\s*stock)\b/i.test(notes)) return 'Floorstock';
   }
 
   const hex = String(row['__rowBg'] || '').trim().toLowerCase();
@@ -594,11 +614,11 @@ export function detectDrugClassFromRow(row: Record<string, unknown>): DrugClassT
   if (Number.isNaN(r) || Number.isNaN(g) || Number.isNaN(b)) return null;
   // Ignore near-white backgrounds
   if (r >= 246 && g >= 246 && b >= 246) return null;
+  // Ignore Yellow (DDA)
+  if (r >= 185 && g >= 155 && b <= Math.min(r, g) - 25) return null;
+  // Ignore Grey (CDR / cytotoxic)
+  if (Math.max(r, g, b) - Math.min(r, g, b) <= 18 && r < 245 && r >= 55) return null;
 
-  // Yellow (DDA)
-  if (r >= 185 && g >= 155 && b <= Math.min(r, g) - 25) {
-    return 'DDA';
-  }
   // Red / Pink (Floorstock)
   if (r > g + 22 && r > b + 20) {
     return 'Floorstock';
@@ -606,10 +626,6 @@ export function detectDrugClassFromRow(row: Record<string, unknown>): DrugClassT
   // Blue (Extemp)
   if (b > r + 18 && b >= g - 5) {
     return 'Extemp';
-  }
-  // Grey (CDR)
-  if (Math.max(r, g, b) - Math.min(r, g, b) <= 18 && r < 245 && r >= 55) {
-    return 'CDR';
   }
 
   return null;
@@ -872,9 +888,7 @@ export function mapRowsToFormulary(
 
     const rawDuration = parseNumeric(getCell(row, mapping.maxDurationDays), 0);
     const maxDurationDays = rawDuration > 0 ? Math.round(rawDuration) : 0;
-    const category = getCell(row, mapping.category) || 'B';
-    const indication = getCell(row, mapping.indication) || 'General clinical indication';
-    const drugClass = detectDrugClassFromRow(row);
+    const drugClass = detectDrugClassFromRow(row, notes);
 
     const commonDose = buildCommonDoseSummary({
       minDose: parsedBounds.minDose,
@@ -898,8 +912,8 @@ export function mapRowsToFormulary(
       doseType,
       allowedFrequencies,
       maxDurationDays,
-      category,
-      indication,
+      category: '',
+      indication: '',
       commonDose,
       drugClass,
       notes,
@@ -952,6 +966,19 @@ export function mapRowsToKnownErrors(
   return results;
 }
 
+function getRowFieldFlexible(row: Record<string, unknown>, candidates: string[]): string {
+  const keys = Object.keys(row);
+  for (const cand of candidates) {
+    const target = normHeader(cand);
+    const exactKey = keys.find((k) => normHeader(k) === target);
+    if (exactKey !== undefined) {
+      const val = String(row[exactKey] ?? '').trim();
+      if (val) return val;
+    }
+  }
+  return '';
+}
+
 export function mapRowsToJiaDraftRules(rows: Record<string, unknown>[]): JiaDraftRule[] {
   const rules: JiaDraftRule[] = [];
 
@@ -959,66 +986,68 @@ export function mapRowsToJiaDraftRules(rows: Record<string, unknown>[]): JiaDraf
     const vals = Object.values(row).map((v) => String(v ?? '').trim()).filter(Boolean);
     if (vals.length === 0) return;
 
-    const drugKeyword = String(
-      row['Drug'] ?? row['Drug_Keyword'] ?? row['Drug Name'] ?? row['drug'] ?? vals[0] ?? 'ALL'
-    )
-      .trim()
-      .toUpperCase();
+    const itemRaw =
+      getRowFieldFlexible(row, ['item', 'drug', 'drug_keyword', 'drug name', 'medication']) ||
+      vals[0] ||
+      'ALL';
+    const rulesRaw =
+      getRowFieldFlexible(row, ['rules', 'rule', 'allowed_increments', 'increments', 'acceptable', 'wrong_pattern']) ||
+      (vals.length >= 2 ? vals[1] : '');
+    const justificationRaw =
+      getRowFieldFlexible(row, ['justification', 'reason', 'notes', 'remarks', 'description', 'correct']) ||
+      (vals.length >= 3 ? vals.slice(2).join(' · ') : '');
 
-    const formScope = String(
-      row['Form'] ?? row['Unit'] ?? row['Dose_Unit'] ?? row['form'] ?? 'TAB'
-    )
-      .trim()
-      .toUpperCase();
+    const drugKeyword = itemRaw.trim().toUpperCase() || 'ALL';
+    const isGlobalScope = /^(ALL|GENERAL|ANY|TAB|TABS|TABLET|TABLETS|CAP|CAPS|CAPSULE|CAPSULES|ORAL SOLID)$/i.test(
+      drugKeyword
+    );
 
-    const incrementsRaw = String(
-      row['Allowed_Increments'] ?? row['Allowed Increments'] ?? row['Increments'] ?? row['Acceptable'] ?? ''
-    ).trim();
+    if (/0\.25|0\.5|1\.25|1\.5|increment|fraction|acceptable|tab/i.test(rulesRaw) && /\d+(?:\.\d+)?/.test(rulesRaw)) {
+      // Strip forbidden examples like "no 1.99 tab" / "not 0.33" / "avoid 1.75" before extracting allowed numbers
+      const positivePart = rulesRaw.replace(
+        /\b(?:no|not|avoid|reject|disallow|never|cannot|can't|exclude|except)\s+\d+(?:\.\d+)?(?:\s*(?:tab|tabs|tablet|cap|capsule|biji))?/gi,
+        ' '
+      );
+      const nums = (positivePart.match(/\d+(?:\.\d+)?/g) || [])
+        .map((n) => parseFloat(n))
+        .filter((n) => Number.isFinite(n) && n > 0 && n <= 10);
 
-    const wrongPattern = String(
-      row['Wrong_Pattern'] ?? row['Wrong Value'] ?? row['Rule'] ?? row['Forbidden'] ?? ''
-    ).trim();
-
-    const correctGuidance = String(
-      row['Correct'] ?? row['Correct_Value'] ?? row['Guidance'] ?? row['Action'] ?? ''
-    ).trim();
-
-    const notes = String(
-      row['Notes'] ?? row['Remarks'] ?? row['Description'] ?? vals.slice(1).join(' · ')
-    ).trim();
-
-    if (incrementsRaw || /0\.25|0\.5|1\.25|1\.5|increment|fraction/i.test(vals.join(' '))) {
-      const nums = (incrementsRaw || vals.join(' '))
-        .match(/\d+(?:\.\d+)?/g)
-        ?.map((n) => parseFloat(n))
-        .filter((n) => Number.isFinite(n) && n > 0);
       rules.push({
         id: `rule-inc-${idx + 1}`,
-        drugKeyword: drugKeyword || 'ALL',
-        formScope: formScope || 'TAB',
+        drugKeyword: isGlobalScope ? 'ALL' : drugKeyword,
+        formScope: 'TAB',
         ruleType: 'increment',
-        allowedIncrements: nums && nums.length > 0 ? nums : undefined,
-        correctGuidance: correctGuidance || 'Use standard tablet/capsule fractions (e.g. 0.5, 1, 1.25, 1.5)',
-        notes: notes || 'Screening rule: dose increment check',
+        allowedIncrements: nums.length > 0 ? nums : undefined,
+        correctGuidance: rulesRaw,
+        notes: justificationRaw || rulesRaw,
+        item: itemRaw,
+        rules: rulesRaw,
+        justification: justificationRaw,
       });
-    } else if (wrongPattern) {
+    } else if (rulesRaw) {
       rules.push({
         id: `rule-pat-${idx + 1}`,
-        drugKeyword: drugKeyword || 'ALL',
-        formScope: formScope || 'ALL',
+        drugKeyword: isGlobalScope ? 'ALL' : drugKeyword,
+        formScope: 'ALL',
         ruleType: 'forbidden_pattern',
-        wrongPattern,
-        correctGuidance: correctGuidance || 'Verify against screening rules tab',
-        notes: notes || wrongPattern,
+        wrongPattern: rulesRaw,
+        correctGuidance: rulesRaw,
+        notes: justificationRaw || rulesRaw,
+        item: itemRaw,
+        rules: rulesRaw,
+        justification: justificationRaw,
       });
-    } else if (notes) {
+    } else if (justificationRaw) {
       rules.push({
         id: `rule-note-${idx + 1}`,
-        drugKeyword: drugKeyword || 'ALL',
-        formScope: formScope || 'ALL',
+        drugKeyword: isGlobalScope ? 'ALL' : drugKeyword,
+        formScope: 'ALL',
         ruleType: 'note',
-        notes,
-        correctGuidance,
+        notes: justificationRaw,
+        correctGuidance: rulesRaw,
+        item: itemRaw,
+        rules: rulesRaw,
+        justification: justificationRaw,
       });
     }
   });
@@ -1049,9 +1078,7 @@ export function mapRowsToLoggedErrors(rows: Record<string, unknown>[]): LoggedMe
 
       const classRaw = String(row['Class'] ?? row['Drug_Class'] ?? '').trim();
       const drugClass: DrugClassTag | null =
-        classRaw === 'Extemp' || classRaw === 'Floorstock' || classRaw === 'CDR' || classRaw === 'DDA'
-          ? classRaw
-          : null;
+        classRaw === 'Extemp' || classRaw === 'Floorstock' ? classRaw : null;
 
       return {
         id: `log-${idx + 1}`,

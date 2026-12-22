@@ -20,19 +20,21 @@ import {
   Legend,
 } from 'recharts';
 import {
+  LoggedMedicationError,
   ScreenedPrescriptionResult,
   OutcomeStats,
   ScreeningOutcomeType,
 } from '../types';
 import { exportStatsToExcel } from '../utils/excelExporter';
+import { shortenDrugDisplayName } from '../utils/screeningEngine';
 
 interface AnalyticsViewProps {
   results: ScreenedPrescriptionResult[];
+  loggedErrors: LoggedMedicationError[];
 }
 
-export const AnalyticsView: React.FC<AnalyticsViewProps> = ({ results }) => {
+export const AnalyticsView: React.FC<AnalyticsViewProps> = ({ results, loggedErrors }) => {
   const totalPrescriptions = results.length;
-  const totalMedicationLines = results.reduce((acc, r) => acc + r.items.length, 0);
 
   const outcomesCount: Record<ScreeningOutcomeType, number> = {
     NORMAL: 0,
@@ -51,6 +53,9 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({ results }) => {
     { normal: number; unusual: number; knownError: number; uninterpretable: number }
   > = {};
 
+  const sessionKeys = new Set<string>();
+  let sessionLineCount = 0;
+
   results.forEach((res) => {
     const ward = res.patient.ward || 'General Ward';
     if (!wardMap[ward]) {
@@ -58,6 +63,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({ results }) => {
     }
 
     res.items.forEach((itemRes) => {
+      sessionLineCount++;
       outcomesCount[itemRes.outcome]++;
 
       if (itemRes.outcome === 'NORMAL') wardMap[ward].normal++;
@@ -68,10 +74,13 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({ results }) => {
       itemRes.findings.forEach((f) => {
         const jenis = f.jenisKesalahan || 'Others';
         jenisKesalahanBreakdown[jenis] = (jenisKesalahanBreakdown[jenis] || 0) + 1;
+        sessionKeys.add(
+          `${res.patient.tarikh}|${res.patient.rn}|${shortenDrugDisplayName(itemRes.item.drugName).toUpperCase()}|${jenis.toUpperCase()}`
+        );
       });
 
       if (itemRes.outcome !== 'NORMAL') {
-        const dName = itemRes.item.drugName;
+        const dName = shortenDrugDisplayName(itemRes.item.drugName);
         if (!topFlaggedMap[dName]) {
           topFlaggedMap[dName] = { count: 0, primaryOutcome: itemRes.outcome };
         }
@@ -79,6 +88,40 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({ results }) => {
       }
     });
   });
+
+  // Merge historical rows from Google Sheet 'medication errors' tab (excluding items already counted in this session)
+  let historicalMergedCount = 0;
+  loggedErrors.forEach((log) => {
+    const key = `${log.date}|${log.rn}|${shortenDrugDisplayName(log.drugName).toUpperCase()}|${log.errorType.toUpperCase()}`;
+    if (sessionKeys.has(key)) return;
+    sessionKeys.add(key);
+    historicalMergedCount++;
+
+    const outcome = log.outcome || 'KNOWN_ERROR_PATTERN';
+    outcomesCount[outcome] = (outcomesCount[outcome] || 0) + 1;
+
+    const ward = log.ward || 'General Ward';
+    if (!wardMap[ward]) {
+      wardMap[ward] = { normal: 0, unusual: 0, knownError: 0, uninterpretable: 0 };
+    }
+    if (outcome === 'NORMAL') wardMap[ward].normal++;
+    if (outcome === 'UNUSUAL') wardMap[ward].unusual++;
+    if (outcome === 'KNOWN_ERROR_PATTERN') wardMap[ward].knownError++;
+    if (outcome === 'UNABLE_TO_INTERPRET') wardMap[ward].uninterpretable++;
+
+    const jenis = log.errorType || 'Others';
+    jenisKesalahanBreakdown[jenis] = (jenisKesalahanBreakdown[jenis] || 0) + 1;
+
+    if (outcome !== 'NORMAL') {
+      const dName = shortenDrugDisplayName(log.drugName);
+      if (!topFlaggedMap[dName]) {
+        topFlaggedMap[dName] = { count: 0, primaryOutcome: outcome };
+      }
+      topFlaggedMap[dName].count++;
+    }
+  });
+
+  const totalMedicationLines = sessionLineCount + historicalMergedCount;
 
   const outcomesPercentage: Record<ScreeningOutcomeType, number> = {
     NORMAL:
@@ -151,9 +194,12 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({ results }) => {
             Screening Analytics
           </h1>
           <p className="text-sm text-slate-600 mt-1">
-            Summary metrics across {totalPrescriptions} prescription
-            {totalPrescriptions === 1 ? '' : 's'} and {totalMedicationLines} medication line
-            {totalMedicationLines === 1 ? '' : 's'} evaluated in this session.
+            Summary metrics across {sessionLineCount} live session line
+            {sessionLineCount === 1 ? '' : 's'}
+            {historicalMergedCount > 0
+              ? ` plus ${historicalMergedCount} historical error record${historicalMergedCount === 1 ? '' : 's'} from Google Sheet (medication errors)`
+              : ` (${totalPrescriptions} prescription${totalPrescriptions === 1 ? '' : 's'})`}
+            .
           </p>
         </div>
 
@@ -364,6 +410,74 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({ results }) => {
           </table>
         </div>
       </div>
+      {/* Persistent Medication Errors History Log */}
+      <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-3">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-900">
+              Medication Errors History (<code className="font-mono">medication errors</code>)
+            </h2>
+            <p className="text-xs text-slate-500">
+              Accumulated errors logged from screenings and synced from Google Sheets
+            </p>
+          </div>
+          <span className="text-xs font-mono text-slate-500 tabular-nums">
+            {loggedErrors.length} record{loggedErrors.length === 1 ? '' : 's'}
+          </span>
+        </div>
+        <div className="overflow-x-auto">
+          <table className="w-full text-left border-collapse text-xs">
+            <thead>
+              <tr className="bg-slate-50 text-slate-600 font-semibold border-b border-slate-200 whitespace-nowrap">
+                <th className="py-2.5 px-4">Date</th>
+                <th className="py-2.5 px-3 font-mono">RN</th>
+                <th className="py-2.5 px-3">Ward</th>
+                <th className="py-2.5 px-4">Drug</th>
+                <th className="py-2.5 px-3">Error Type</th>
+                <th className="py-2.5 px-4">HCTM Common Dose</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-200 text-slate-800">
+              {loggedErrors.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="py-8 text-center text-slate-500">
+                    No medication errors logged yet. Flagged items will appear here and save to your <code className="font-mono">medication errors</code> tab automatically.
+                  </td>
+                </tr>
+              ) : (
+                loggedErrors.slice(0, 50).map((err) => (
+                  <tr key={err.id} className="hover:bg-slate-50/70">
+                    <td className="py-2 px-4 font-mono tabular-nums whitespace-nowrap text-slate-600">
+                      {err.date || '—'}
+                    </td>
+                    <td className="py-2 px-3 font-mono tabular-nums whitespace-nowrap">
+                      {err.rn}
+                    </td>
+                    <td className="py-2 px-3 whitespace-nowrap text-slate-600">
+                      {err.ward}
+                    </td>
+                    <td className="py-2 px-4 font-semibold text-slate-900 whitespace-nowrap">
+                      {shortenDrugDisplayName(err.drugName)}
+                      {(err.drugClass === 'Extemp' || err.drugClass === 'Floorstock') && (
+                        <span className="ml-1.5 text-[11px] font-medium text-slate-500">
+                          [{err.drugClass === 'Extemp' ? 'Extemp · Syrup' : 'Floorstock'}]
+                        </span>
+                      )}
+                    </td>
+                    <td className="py-2 px-3 text-rose-700 font-medium whitespace-nowrap">
+                      {err.errorType}
+                    </td>
+                    <td className="py-2 px-4 font-mono text-emerald-800 whitespace-nowrap">
+                      {err.commonDose || '—'}
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
     </div>
   );
 };
+

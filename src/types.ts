@@ -12,7 +12,7 @@ export type ScreeningOutcomeType =
 
 export type DoseType = 'single' | 'daily_total';
 
-export type DrugClassTag = 'Extemp' | 'Floorstock' | 'CDR' | 'DDA';
+export type DrugClassTag = 'Extemp' | 'Floorstock';
 
 export interface FormularyReference {
   id: string;
@@ -43,6 +43,9 @@ export interface JiaDraftRule {
   wrongPattern?: string;
   correctGuidance?: string;
   notes?: string;
+  item?: string;
+  rules?: string;
+  justification?: string;
 }
 
 export interface LoggedMedicationError {

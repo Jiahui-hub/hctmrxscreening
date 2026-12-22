@@ -35,17 +35,12 @@ interface SheetSettingsViewProps {
 
 const FORMULARY_FIELDS: { key: keyof FormularyColumnMapping; label: string; required?: boolean }[] = [
   { key: 'drugName', label: 'Drug Name', required: true },
-  { key: 'minDose', label: 'Min Dose' },
-  { key: 'maxDose', label: 'Max Dose (Single / Range)' },
-  { key: 'maxDailyDose', label: 'Max Daily Dose (per day)' },
-  { key: 'doseUnit', label: 'Dose Unit' },
-  { key: 'doseType', label: 'Dose Type (single / daily)' },
-  { key: 'allowedFrequencies', label: 'Allowed Frequencies' },
-  { key: 'maxDurationDays', label: 'Max Duration (Days)' },
-  { key: 'commonDose', label: 'Common Dose' },
-  { key: 'category', label: 'Category' },
-  { key: 'indication', label: 'Indication' },
-  { key: 'notes', label: 'Clinical Notes' },
+  { key: 'minDose', label: 'Dose_min (Min Dose)' },
+  { key: 'maxDose', label: 'Dose_max (Max Dose)' },
+  { key: 'doseUnit', label: 'Dose_unit (Unit)' },
+  { key: 'allowedFrequencies', label: 'Frequency' },
+  { key: 'maxDailyDose', label: 'Max_Dose (Max Daily Dose)' },
+  { key: 'notes', label: 'notes (for screening)' },
 ];
 
 const ERROR_FIELDS: { key: keyof KnownErrorColumnMapping; label: string; required?: boolean }[] = [

@@ -374,10 +374,8 @@ const ORAL_SOLID_DOSE_UNITS = new Set([
 ]);
 
 const DRUG_CLASS_GUIDANCE: Record<DrugClassTag, string> = {
-  Extemp: 'Extemp (Blue) — Extemporaneous compounding item; verify formula, stability & expiry.',
-  Floorstock: 'Floorstock (Red) — Ward floor stock item; confirm if separate pharmacy dispensing is needed.',
-  CDR: 'CDR (Grey) — Cytotoxic Drug Reconstitution item; verify BSA/regimen & oncology endorsement.',
-  DDA: 'DDA (Yellow) — Dangerous Drugs Act item; verify DDA authorization & 5-day inpatient supply limit.',
+  Extemp: 'Extemp (Blue) — Extemporaneous item (syrup available); verify formulation, stability & expiry.',
+  Floorstock: 'Floorstock (Red) — Ward floorstock item; confirm if separate pharmacy supply is needed.',
 };
 
 function formatDoseNumber(n: number): string {
@@ -494,13 +492,15 @@ export function screenMedicationItem(
   }
 
   const matchedRef = findFormularyMatch(med.drugName, formulary);
-  const drugClass: DrugClassTag | null = matchedRef?.drugClass || null;
+  const rawClass = matchedRef?.drugClass;
+  const drugClass: DrugClassTag | null =
+    rawClass === 'Extemp' || rawClass === 'Floorstock' ? rawClass : null;
   const commonDoseSummary = formatFormularyCommonDose(matchedRef);
 
   if (matchedRef) {
-    // --- Special Colour-Coded Drug Class Check (Blue Extemp, Red Floorstock, Grey CDR, Yellow DDA) ---
+    // --- Special Highlight Check (Blue Extemp [syrup] & Red Floorstock only; ignores CDR & DDA) ---
     if (drugClass) {
-      const classJenis = `Class Alert · ${drugClass}`;
+      const classJenis = drugClass === 'Extemp' ? 'Extemp (Syrup)' : 'Floorstock';
       if (!isExcepted(matchedRef.drugName, classJenis)) {
         findings.push({
           outcome: 'UNUSUAL',
@@ -508,9 +508,11 @@ export function screenMedicationItem(
           keterangan: DRUG_CLASS_GUIDANCE[drugClass],
           details: [{
             field: 'drug_class',
-            prescribedValue: `${drugClass} (${matchedRef.drugName})`,
-            referenceValue: commonDoseSummary || `${drugClass} verification protocol`,
-            rationale: DRUG_CLASS_GUIDANCE[drugClass],
+            prescribedValue: `${classJenis} (${matchedRef.drugName})`,
+            referenceValue: commonDoseSummary || `${classJenis} check`,
+            rationale: matchedRef.notes
+              ? `${DRUG_CLASS_GUIDANCE[drugClass]} Note: ${matchedRef.notes}`
+              : DRUG_CLASS_GUIDANCE[drugClass],
           }]
         });
       }
@@ -549,7 +551,10 @@ export function screenMedicationItem(
           ? maxBound
           : 0;
       const dailyDoseComparable = singleDoseComparable * effectiveFreqTimes;
-      const freqLabel = `${med.freqCode} (${formatDoseNumber(effectiveFreqTimes)}x/day)`;
+      const freqLabel =
+        med.freqCode.toLowerCase().includes('x/day')
+          ? med.freqCode
+          : `${med.freqCode} (${formatDoseNumber(effectiveFreqTimes)}x/day)`;
       const isDailyBasis = matchedRef.doseType === 'daily_total';
       const activeDoseValue = isDailyBasis ? dailyDoseComparable : singleDoseComparable;
       const basisSuffix = isDailyBasis ? '/day' : '';

@@ -727,10 +727,10 @@ function ensureFormularySheetSetUp() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   let sheet = ss.getSheetByName(CONFIG.FORMULARY_SHEET_NAME) || ss.insertSheet(CONFIG.FORMULARY_SHEET_NAME);
   if (sheet.getLastRow() === 0) {
-    sheet.appendRow(['drug_name', 'min_dose', 'max_dose', 'dose_unit', 'allowed_freqs', 'max_duration_days', 'category', 'indication', 'notes']);
-    sheet.appendRow(['AZITHROMYCIN 250MG TAB', 250, 500, 'MG', 'OD', 5, 'A*', 'Respiratory infection', 'Standard adult dose']);
-    sheet.appendRow(['AMLODIPINE 10MG TAB', 2.5, 10, 'MG', 'OD', 90, 'B', 'Hypertension', 'Max 10mg daily']);
-    sheet.appendRow(['PARACETAMOL 500MG TAB', 500, 1000, 'MG', 'QID|TDS|BD', 30, 'C', 'Pain / Pyrexia', 'Max 4g daily']);
+    sheet.appendRow(['Drug_Name', 'Dose_min', 'Dose_max', 'Dose_unit', 'Frequency', 'Max_Dose', 'notes (for screening)']);
+    sheet.appendRow(['AZITHROMYCIN 250MG TAB', 250, 500, 'MG', 'OD', 500, 'Standard adult dose']);
+    sheet.appendRow(['AMLODIPINE 10MG TAB', 2.5, 10, 'MG', 'OD', 10, 'Max 10mg daily']);
+    sheet.appendRow(['PARACETAMOL 500MG TAB', 500, 1000, 'MG', 'BD-QID', 4000, 'Max 4g daily']);
     sheet.setFrozenRows(1);
   }
 }

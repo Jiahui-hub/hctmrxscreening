@@ -41,7 +41,7 @@ import { exportScreeningResultsToExcel } from '../utils/excelExporter';
 
 const CLASS_BADGE_STYLES: Record<DrugClassTag, { label: string; classes: string; dot: string }> = {
   Extemp: {
-    label: 'Blue · Extemp',
+    label: 'Blue · Extemp (Syrup)',
     classes: 'text-blue-800 bg-blue-50 border-blue-200',
     dot: 'bg-blue-600',
   },
@@ -49,16 +49,6 @@ const CLASS_BADGE_STYLES: Record<DrugClassTag, { label: string; classes: string;
     label: 'Red · Floorstock',
     classes: 'text-rose-800 bg-rose-50 border-rose-200',
     dot: 'bg-rose-600',
-  },
-  CDR: {
-    label: 'Grey · CDR',
-    classes: 'text-slate-700 bg-slate-100 border-slate-300',
-    dot: 'bg-slate-500',
-  },
-  DDA: {
-    label: 'Yellow · DDA',
-    classes: 'text-amber-900 bg-amber-50 border-amber-300',
-    dot: 'bg-amber-500',
   },
 };
 
@@ -1095,9 +1085,10 @@ Disediakan : 30 Hari 30 BIJI`;
                     const isExpanded = expandedItemId === `${result.id}-${originalIdx}`;
                     const isNormalDimmed =
                       filterOutcome === 'ISSUES' && itemResult.outcome === 'NORMAL';
-                    const classMeta = itemResult.drugClass
-                      ? CLASS_BADGE_STYLES[itemResult.drugClass]
-                      : null;
+                    const classMeta =
+                      itemResult.drugClass === 'Extemp' || itemResult.drugClass === 'Floorstock'
+                        ? CLASS_BADGE_STYLES[itemResult.drugClass]
+                        : null;
                     const activeDecision =
                       itemResult.pharmacistDecision ||
                       (itemResult.outcome === 'NORMAL' ? '—' : 'Pending');
@@ -1126,11 +1117,6 @@ Disediakan : 30 Hari 30 BIJI`;
                                 >
                                   <span className={`w-1.5 h-1.5 rounded-full ${classMeta.dot}`} />
                                   <span>{classMeta.label}</span>
-                                </span>
-                              )}
-                              {itemResult.item.kategori && (
-                                <span className="text-xs text-slate-500">
-                                  · Cat {itemResult.item.kategori}
                                 </span>
                               )}
                             </div>
@@ -1291,10 +1277,12 @@ Disediakan : 30 Hari 30 BIJI`;
                                   {itemResult.matchedReference.allowedFrequencies.length > 0
                                     ? ` · Freq: ${itemResult.matchedReference.allowedFrequencies.join(', ')}`
                                     : ''}
-                                  {itemResult.matchedReference.maxDurationDays > 0
-                                    ? ` · Max ${itemResult.matchedReference.maxDurationDays} days`
-                                    : ''}
                                 </p>
+                                {itemResult.matchedReference.notes && (
+                                  <p className="text-slate-600 mt-1">
+                                    Notes: {itemResult.matchedReference.notes}
+                                  </p>
+                                )}
                               </div>
                             ) : (
                               <div className="text-slate-600 bg-slate-50 border border-slate-200 rounded-lg p-3">
@@ -1410,9 +1398,9 @@ Disediakan : 30 Hari 30 BIJI`;
                           </td>
                           <td className="py-2.5 px-4 font-medium text-slate-900 whitespace-nowrap">
                             {shortenDrugDisplayName(itemRes.item.drugName)}
-                            {itemRes.drugClass && (
+                            {(itemRes.drugClass === 'Extemp' || itemRes.drugClass === 'Floorstock') && (
                               <span className="ml-1.5 text-[11px] font-semibold text-slate-500">
-                                [{itemRes.drugClass}]
+                                [{itemRes.drugClass === 'Extemp' ? 'Extemp · Syrup' : 'Floorstock'}]
                               </span>
                             )}
                           </td>
