@@ -8,16 +8,14 @@ export function exportFormularyToExcel(formulary: FormularyReference[]) {
   const data = formulary.map(item => ({
     'ID': item.id,
     'Drug Name': item.drugName,
+    'Formulation': item.formulation || '',
     'Normalized Name': item.normalizedName,
     'Min Dose': item.minDose,
     'Max Dose': item.maxDose,
+    'Max Daily Dose': item.maxDailyDose || '',
     'Dose Unit': item.doseUnit,
-    'Dose Type': item.doseType,
     'Allowed Frequencies': (item.allowedFrequencies || []).join('|'),
-    'Max Duration (Days)': item.maxDurationDays,
-    'Category': item.category,
-    'Indication': item.indication,
-    'Notes': item.notes || '',
+    'Notes (for screening)': item.notes || '',
   }));
 
   const worksheet = XLSX.utils.json_to_sheet(data);

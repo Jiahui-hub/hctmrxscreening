@@ -44,7 +44,7 @@ const COUNTABLE_UNITS = new Set([
   'CAPSULES', 'PATCH', 'PUFF', 'DROP', 'DROPS', 'AMPOULE', 'AMP', 'VIAL'
 ]);
 
-const FORM_WORDS = /\b(TAB(LET)?|CAP(SULE)?|INJ(ECTION)?|SYRUP|SOLUTION|SUSPENSION|CREAM|OINTMENT|DROPS?|PATCH|SPRAY|SEMBURAN|BIJI|SACHET|PACK|AMPOULE|AMP|VIAL)\b/gi;
+const FORM_WORDS = /\b(TAB(LET)?|CAP(SULE)?|INJ(ECTION)?|SYRUP|ELIXIR|LIQUID|MIXTURE|SOLUTION|SUSPENSION|CREAM|OINT(MENT)?|LOTION|SHAMPOO|DROPS?|PATCH|SPRAY|SEMBURAN|MIST|AEROSOL|GARGLE|MOUTHWASH|LOZENGE|PASTILLE|SUPP(OSITORY)?|PESSARY|ENEMA|BIJI|SACHET|PACK|AMPOULE|AMP|VIAL|EXTEMP)\b/gi;
 
 /**
  * Normalizes drug name by stripping brand names in parens, strengths, dosage form terms
@@ -96,11 +96,16 @@ const COUNTABLE_DISPENSE_UNITS = new Set([
 const CONTAINER_OR_TOPICAL_KEYWORDS = /\b(GEL|CREAM|OINTMENT|PASTE|SYRUP|ELIXIR|SOLUTION|SUSPENSION|INJ|INJECTION|VIAL|AMP|AMPOULE|KIT|SPRAY|DROPS|INHALER|PUFF|PEN|TUBE|BOTTLE)\b/i;
 
 const DOSAGE_FORM_GROUPS: { group: string; pattern: RegExp }[] = [
-  { group: 'INJ', pattern: /\b(INJ|INJECTION|VIAL|AMP|AMPOULE|IV|IM|SC)\b/i },
-  { group: 'TOPICAL', pattern: /\b(GEL|CREAM|OINTMENT|PASTE|LOTION)\b/i },
-  { group: 'LIQUID', pattern: /\b(SYRUP|ELIXIR|SOLUTION|SUSPENSION|LIQUID|DROPS|SPRAY|KIT|RINSE)\b/i },
-  { group: 'INHALER', pattern: /\b(INHALER|PUFF|TURBUHALER|ACCUHALER|MDI|EVOHALER)\b/i },
-  { group: 'ORAL_SOLID', pattern: /\b(TAB|TABLET|CAP|CAPSULE|BIJI|KAPSUL|SACHET)\b/i },
+  { group: 'GARGLE', pattern: /\b(GARGLE|MOUTHWASH|MOUTH\s*WASH|ORAL\s*RINSE)\b/i },
+  { group: 'SPRAY', pattern: /\b(SPRAY|SEMBURAN|MIST|AEROSOL)\b/i },
+  { group: 'LOZENGE', pattern: /\b(LOZENGE|PASTILLE|TROCHE)\b/i },
+  { group: 'DROPS', pattern: /\b(EYE\s*DROPS?|EAR\s*DROPS?|NASAL\s*DROPS?|DROPS?)\b/i },
+  { group: 'SUPP', pattern: /\b(SUPP|SUPPOSITORY|PESSARY|ENEMA)\b/i },
+  { group: 'INJ', pattern: /\b(INJ|INJECTION|VIAL|AMP|AMPOULE|IV|IM|SC|INFUSION)\b/i },
+  { group: 'TOPICAL', pattern: /\b(GEL|CREAM|OINT|OINTMENT|PASTE|LOTION|SHAMPOO)\b/i },
+  { group: 'INHALER', pattern: /\b(INHALER|PUFF|TURBUHALER|ACCUHALER|MDI|EVOHALER|NEB|NEBULISER|RESPULES?)\b/i },
+  { group: 'LIQUID', pattern: /\b(SYRUP|ELIXIR|SOLUTION|SUSPENSION|LIQUID|KIT|RINSE|MIXTURE|EMULSION|EXTEMP)\b/i },
+  { group: 'ORAL_SOLID', pattern: /\b(TAB|TABLET|CAP|CAPSULE|BIJI|KAPSUL|SACHET|GRANULE|POWDER)\b/i },
 ];
 
 function detectFormGroup(drugName: string): string | null {
@@ -338,7 +343,7 @@ export function findFormularyMatch(drugName: string, formulary: FormularyReferen
 
   for (const ref of formulary) {
     const refNorm = ref.normalizedName || normalizeDrugName(ref.drugName);
-    const refForm = detectFormGroup(ref.drugName);
+    const refForm = detectFormGroup(`${ref.drugName} ${ref.formulation || ''}`);
     const refStrength = extractUnitStrengthMg(ref.drugName);
 
     let score = 0;
@@ -352,9 +357,9 @@ export function findFormularyMatch(drugName: string, formulary: FormularyReferen
 
     if (score < 0.65) continue;
 
-    // Tie-breaker bonus for matching dosage form (e.g. INJ vs TAB) and strength
+    // Strong tie-breaker for matching formulation (e.g. Gargle vs Spray, Inj vs Tab) and strength
     if (targetForm && refForm) {
-      score += targetForm === refForm ? 0.15 : -0.1;
+      score += targetForm === refForm ? 0.25 : -0.25;
     }
     if (targetStrength !== null && refStrength !== null && Math.abs(targetStrength - refStrength) < 0.01) {
       score += 0.05;
@@ -836,18 +841,21 @@ export function screenFullPrescription(
     screenMedicationItem(med, patient, formulary, knownErrors, exceptions, jiaDraftRules)
   );
 
-  // Check duplicate medications across the same prescription (by normalized drug name)
+  // Check duplicate medications across the same prescription (by normalized drug name + formulation group)
   const drugGroups = new Map<string, number[]>();
   itemResults.forEach((res, idx) => {
-    const key = normalizeDrugName(res.item.drugName) || res.item.drugName.trim().toUpperCase();
-    if (!key) return;
+    const baseKey = normalizeDrugName(res.item.drugName) || res.item.drugName.trim().toUpperCase();
+    if (!baseKey) return;
+    const formGrp = detectFormGroup(res.item.drugName) || 'GENERAL';
+    const key = `${baseKey}::${formGrp}`;
     const list = drugGroups.get(key) || [];
     list.push(idx);
     drugGroups.set(key, list);
   });
 
-  drugGroups.forEach((indices, normKey) => {
+  drugGroups.forEach((indices, compositeKey) => {
     if (indices.length < 2) return;
+    const normKey = compositeKey.split('::')[0];
 
     indices.forEach((idx) => {
       const res = itemResults[idx];

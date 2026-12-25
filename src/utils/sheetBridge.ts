@@ -27,6 +27,7 @@ export const LOCKED_SHEET_URL: string = (
 
 export const EMPTY_FORMULARY_MAPPING: FormularyColumnMapping = {
   drugName: '',
+  formulation: '',
   minDose: '',
   maxDose: '',
   maxDailyDose: '',
@@ -281,12 +282,32 @@ export function autoDetectFormularyMapping(
       /(admin|amin|minute|duration|days?|tempoh|supply|age|weight|unit)/i
     );
 
+  const exactFormulation = exactFind([
+    'Formulation',
+    'formulations',
+    'dosage form',
+    'dosage_form',
+    'drug form',
+    'form',
+    'forms',
+    'sediaan',
+    'bentuk',
+  ]);
+
   return {
     drugName: findBestHeader(
       headers,
       ['drug_name', 'drug name', 'drug', 'medication', 'nama ubat', 'generic name', 'item', 'ubat'],
       existing.drugName
     ),
+    formulation:
+      exactFormulation ||
+      findBestHeader(
+        headers,
+        ['formulation', 'formulations', 'dosage form', 'dosage_form', 'drug form', 'form', 'forms', 'sediaan', 'bentuk'],
+        existing.formulation,
+        /(error|wrong|note|remark)/i
+      ),
     minDose,
     maxDose,
     maxDailyDose,
@@ -825,6 +846,29 @@ function parseDoseBounds(
   };
 }
 
+export function splitFormulations(raw: string): string[] {
+  if (!raw || !raw.trim()) return [];
+  const protectedText = raw
+    .trim()
+    .replace(/\b(eye|ear|nasal|oral|topical)\s*\/\s*(eye|ear|nasal|oral|topical)\b/gi, '$1__SLASH__$2');
+
+  const parts = protectedText
+    .split(/\s*(?:\r?\n|,|;|\||&|\band\b|\s+\/\s+|\/)\s*/i)
+    .map((p) => p.replace(/__SLASH__/g, '/').replace(/^[-•*\d.)\s]+/, '').trim())
+    .filter(Boolean);
+
+  const seen = new Set<string>();
+  const unique: string[] = [];
+  for (const part of parts) {
+    const key = part.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      unique.push(part);
+    }
+  }
+  return unique;
+}
+
 export function mapRowsToFormulary(
   rows: Record<string, unknown>[],
   mapping: FormularyColumnMapping
@@ -832,14 +876,30 @@ export function mapRowsToFormulary(
   const results: FormularyReference[] = [];
   const maxHeaderIsDaily = isDailyDoseHeader(mapping.maxDose);
   const minHeaderIsDaily = isDailyDoseHeader(mapping.minDose);
+  let lastDrugName = '';
 
   rows.forEach((row, index) => {
-    const drugName = getCell(row, mapping.drugName);
-    if (!drugName) return;
-
+    const rawDrugName = getCell(row, mapping.drugName);
+    const formulationRaw = getCell(row, mapping.formulation);
     const minRaw = getCell(row, mapping.minDose);
     const maxRaw = getCell(row, mapping.maxDose);
     const maxDailyRaw = getCell(row, mapping.maxDailyDose);
+    const freqsRaw = getCell(row, mapping.allowedFrequencies);
+
+    // Handle merged/grouped generic name cells in Google Sheets:
+    // carry forward lastDrugName when drugName is blank but formulation or dosing fields exist
+    let drugName = rawDrugName;
+    if (!drugName) {
+      const hasSubRowData = Boolean(formulationRaw || minRaw || maxRaw || maxDailyRaw || freqsRaw);
+      if (hasSubRowData && lastDrugName) {
+        drugName = lastDrugName;
+      } else {
+        return;
+      }
+    } else {
+      lastDrugName = drugName;
+    }
+
     const explicitUnit = getCell(row, mapping.doseUnit);
 
     const parsedBounds = parseDoseBounds(minRaw, maxRaw, maxDailyRaw, explicitUnit);
@@ -883,7 +943,6 @@ export function mapRowsToFormulary(
       }
     }
 
-    const freqsRaw = getCell(row, mapping.allowedFrequencies);
     const allowedFrequencies = parseAllowedFrequencies(freqsRaw);
 
     const rawDuration = parseNumeric(getCell(row, mapping.maxDurationDays), 0);
@@ -901,23 +960,30 @@ export function mapRowsToFormulary(
       commonDose: commonDoseRaw,
     });
 
-    results.push({
-      id: `gs-ref-${index + 1}`,
-      drugName,
-      normalizedName: normalizeDrugName(drugName) || drugName.toUpperCase(),
-      minDose: parsedBounds.minDose,
-      maxDose: parsedBounds.maxDose,
-      maxDailyDose: finalMaxDailyDose > 0 ? finalMaxDailyDose : undefined,
-      doseUnit: parsedBounds.unit,
-      doseType,
-      allowedFrequencies,
-      maxDurationDays,
-      category: '',
-      indication: '',
-      commonDose,
-      drugClass,
-      notes,
-      updatedAt: new Date().toISOString(),
+    const splitForms = splitFormulations(formulationRaw);
+    const formEntries = splitForms.length > 0 ? splitForms : [''];
+    const normalizedName = normalizeDrugName(drugName) || drugName.toUpperCase();
+
+    formEntries.forEach((formLabel, fIdx) => {
+      results.push({
+        id: formEntries.length > 1 ? `gs-ref-${index + 1}-${fIdx + 1}` : `gs-ref-${index + 1}`,
+        drugName,
+        formulation: formLabel || undefined,
+        normalizedName,
+        minDose: parsedBounds.minDose,
+        maxDose: parsedBounds.maxDose,
+        maxDailyDose: finalMaxDailyDose > 0 ? finalMaxDailyDose : undefined,
+        doseUnit: parsedBounds.unit,
+        doseType,
+        allowedFrequencies,
+        maxDurationDays,
+        category: '',
+        indication: '',
+        commonDose,
+        drugClass,
+        notes,
+        updatedAt: new Date().toISOString(),
+      });
     });
   });
 

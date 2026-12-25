@@ -68,6 +68,7 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
   const [editingRef, setEditingRef] = useState<FormularyReference | null>(null);
   const [refForm, setRefForm] = useState({
     drugName: '',
+    formulation: '',
     minDose: 0,
     maxDose: 0,
     maxDailyDose: 0,
@@ -105,6 +106,7 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
     const q = searchQuery.toLowerCase();
     return (
       item.drugName.toLowerCase().includes(q) ||
+      (item.formulation || '').toLowerCase().includes(q) ||
       (item.notes || '').toLowerCase().includes(q)
     );
   });
@@ -134,6 +136,7 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
     setEditingRef(null);
     setRefForm({
       drugName: '',
+      formulation: '',
       minDose: 0,
       maxDose: 0,
       maxDailyDose: 0,
@@ -151,6 +154,7 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
     setEditingRef(ref);
     setRefForm({
       drugName: ref.drugName,
+      formulation: ref.formulation || '',
       minDose: ref.minDose,
       maxDose: ref.maxDose,
       maxDailyDose: ref.maxDailyDose || 0,
@@ -179,6 +183,7 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
             ? {
                 ...item,
                 drugName: refForm.drugName.trim(),
+                formulation: refForm.formulation.trim() || undefined,
                 normalizedName: normalizeDrugName(refForm.drugName),
                 minDose: Number(refForm.minDose) || 0,
                 maxDose: Number(refForm.maxDose) || 0,
@@ -198,6 +203,7 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
         {
           id: `ref-${Date.now()}`,
           drugName: refForm.drugName.trim(),
+          formulation: refForm.formulation.trim() || undefined,
           normalizedName: normalizeDrugName(refForm.drugName),
           minDose: Number(refForm.minDose) || 0,
           maxDose: Number(refForm.maxDose) || 0,
@@ -439,6 +445,7 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
               <thead>
                 <tr className="bg-slate-50 text-slate-600 font-semibold border-b border-slate-200 whitespace-nowrap">
                   <th className="py-2.5 px-4">Drug Name</th>
+                  <th className="py-2.5 px-3">Formulation</th>
                   <th className="py-2.5 px-3 text-right">Dose Min</th>
                   <th className="py-2.5 px-3 text-right">Dose Max</th>
                   <th className="py-2.5 px-3">Unit</th>
@@ -452,7 +459,7 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
                 {syncState.status === 'syncing' ? (
                   Array.from({ length: 4 }).map((_, idx) => (
                     <tr key={idx}>
-                      <td colSpan={isSheetReadOnly ? 7 : 8} className="py-3 px-4">
+                      <td colSpan={isSheetReadOnly ? 8 : 9} className="py-3 px-4">
                         <div className="h-4 bg-slate-100 rounded animate-pulse" />
                       </td>
                     </tr>
@@ -460,7 +467,7 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
                 ) : filteredFormulary.length === 0 ? (
                   <tr>
                     <td
-                      colSpan={isSheetReadOnly ? 7 : 8}
+                      colSpan={isSheetReadOnly ? 8 : 9}
                       className="py-10 text-center text-slate-500"
                     >
                       No formulary entries match your search.
@@ -495,6 +502,9 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
                               </span>
                             )}
                           </div>
+                        </td>
+                        <td className="py-2 px-3 text-slate-700 whitespace-nowrap">
+                          {item.formulation || '—'}
                         </td>
                         <td className="py-2 px-3 text-right font-mono tabular-nums whitespace-nowrap">
                           {item.minDose > 0 ? item.minDose : '—'}
@@ -746,6 +756,15 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
                   required
                   value={refForm.drugName}
                   onChange={(e) => setRefForm((p) => ({ ...p, drugName: e.target.value }))}
+                  className="w-full px-3 py-2 border border-slate-300 rounded-lg"
+                />
+              </div>
+              <div className="col-span-2">
+                <label className="block font-medium text-slate-700 mb-1">Formulation</label>
+                <input
+                  value={refForm.formulation}
+                  onChange={(e) => setRefForm((p) => ({ ...p, formulation: e.target.value }))}
+                  placeholder="e.g. Gargle, Spray, Tablet, Syrup"
                   className="w-full px-3 py-2 border border-slate-300 rounded-lg"
                 />
               </div>
