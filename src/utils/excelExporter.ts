@@ -8,7 +8,9 @@ export function exportFormularyToExcel(formulary: FormularyReference[]) {
   const data = formulary.map(item => ({
     'ID': item.id,
     'Drug Name': item.drugName,
+    'Brand Name': item.brandName || '',
     'Formulation': item.formulation || '',
+    'Strength (mg)': item.strengthMg ?? '',
     'Normalized Name': item.normalizedName,
     'Min Dose': item.minDose,
     'Max Dose': item.maxDose,

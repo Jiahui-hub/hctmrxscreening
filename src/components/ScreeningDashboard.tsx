@@ -1176,6 +1176,9 @@ Disediakan : 30 Hari 30 BIJI`;
                                     {itemResult.matchedReference?.drugName && (
                                       <span className="text-slate-400">
                                         ({shortenDrugDisplayName(itemResult.matchedReference.drugName)}
+                                        {itemResult.matchedReference.brandName
+                                          ? ` / ${itemResult.matchedReference.brandName}`
+                                          : ''}
                                         {itemResult.matchedReference.formulation
                                           ? ` · ${itemResult.matchedReference.formulation}`
                                           : ''})
@@ -1269,6 +1272,9 @@ Disediakan : 30 Hari 30 BIJI`;
                               <div className="text-slate-700 bg-slate-50 border border-slate-200 rounded-lg p-3">
                                 <span className="font-semibold text-slate-900">
                                   HCTM Formulary Match: {shortenDrugDisplayName(itemResult.matchedReference.drugName)}
+                                  {itemResult.matchedReference.brandName
+                                    ? ` / ${itemResult.matchedReference.brandName}`
+                                    : ''}
                                   {itemResult.matchedReference.formulation
                                     ? ` (${itemResult.matchedReference.formulation})`
                                     : ''}

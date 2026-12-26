@@ -17,7 +17,10 @@ export type DrugClassTag = 'Extemp' | 'Floorstock';
 export interface FormularyReference {
   id: string;
   drugName: string;
+  brandName?: string;
   formulation?: string;
+  formGroup?: string | null;
+  strengthMg?: number | null;
   normalizedName: string;
   minDose: number;
   maxDose: number;
@@ -161,6 +164,7 @@ export interface OutcomeStats {
 
 export interface FormularyColumnMapping {
   drugName: string;
+  brandName: string;
   formulation: string;
   minDose: string;
   maxDose: string;

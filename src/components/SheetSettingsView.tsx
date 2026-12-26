@@ -35,6 +35,7 @@ interface SheetSettingsViewProps {
 
 const FORMULARY_FIELDS: { key: keyof FormularyColumnMapping; label: string; required?: boolean }[] = [
   { key: 'drugName', label: 'Drug Name', required: true },
+  { key: 'brandName', label: 'Brand Name' },
   { key: 'formulation', label: 'Formulation' },
   { key: 'minDose', label: 'Dose_min (Min Dose)' },
   { key: 'maxDose', label: 'Dose_max (Max Dose)' },

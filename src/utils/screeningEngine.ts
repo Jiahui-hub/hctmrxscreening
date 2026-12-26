@@ -32,19 +32,47 @@ export function freqTimesToCode(n: number): string {
 
 const UNIT_TO_MG: Record<string, number> = {
   MG: 1,
+  MILLIGRAM: 1,
+  MILLIGRAMS: 1,
   G: 1000,
-  MCG: 0.001,
+  GM: 1000,
+  GR: 1000,
   GRAM: 1000,
   GRAMS: 1000,
+  MCG: 0.001,
+  UG: 0.001,
+  MICROGRAM: 0.001,
+  MICROGRAMS: 0.001,
   KG: 1000000,
 };
 
+export function canonicalizeDoseUnit(rawUnit: string): string {
+  const u = (rawUnit || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (!u) return '';
+  if (u === 'G' || u === 'GM' || u === 'GR' || u === 'GRAM' || u === 'GRAMS') return 'G';
+  if (u === 'KG' || u === 'KILOGRAM' || u === 'KILOGRAMS') return 'KG';
+  if (u === 'MG' || u === 'MILLIGRAM' || u === 'MILLIGRAMS') return 'MG';
+  if (u === 'MCG' || u === 'UG' || u === 'MICROGRAM' || u === 'MICROGRAMS') return 'MCG';
+  if (u === 'ML' || u === 'MLS' || u === 'MILLILITRE' || u === 'MILLILITER') return 'ML';
+  if (u === 'SPRAY' || u === 'SPRAYS' || u === 'SEMBURAN') return 'SPRAY';
+  if (u === 'PUFF' || u === 'PUFFS') return 'PUFF';
+  if (u === 'DROP' || u === 'DROPS' || u === 'TITIK') return 'DROP';
+  if (u === 'TAB' || u === 'TABS' || u === 'TABLET' || u === 'TABLETS' || u === 'BIJI') return 'TAB';
+  if (u === 'CAP' || u === 'CAPS' || u === 'CAPSULE' || u === 'CAPSULES' || u === 'KAPSUL') return 'CAP';
+  if (u === 'SACHET' || u === 'SACHETS') return 'SACHET';
+  if (u === 'AMP' || u === 'AMPS' || u === 'AMPOULE' || u === 'AMPOULES') return 'AMP';
+  if (u === 'VIAL' || u === 'VIALS') return 'VIAL';
+  if (u === 'PATCH' || u === 'PATCHES') return 'PATCH';
+  if (u === 'UNIT' || u === 'UNITS') return 'UNIT';
+  return u;
+}
+
 const COUNTABLE_UNITS = new Set([
-  'BIJI', 'TAB', 'TABLET', 'TABLETS', 'KAPSUL', 'CAPSULE',
-  'CAPSULES', 'PATCH', 'PUFF', 'DROP', 'DROPS', 'AMPOULE', 'AMP', 'VIAL'
+  'BIJI', 'TAB', 'TABLET', 'TABLETS', 'KAPSUL', 'CAP', 'CAPS', 'CAPSULE',
+  'CAPSULES', 'PATCH', 'PUFF', 'SPRAY', 'DROP', 'DROPS', 'AMPOULE', 'AMP', 'VIAL'
 ]);
 
-const FORM_WORDS = /\b(TAB(LET)?|CAP(SULE)?|INJ(ECTION)?|SYRUP|ELIXIR|LIQUID|MIXTURE|SOLUTION|SUSPENSION|CREAM|OINT(MENT)?|LOTION|SHAMPOO|DROPS?|PATCH|SPRAY|SEMBURAN|MIST|AEROSOL|GARGLE|MOUTHWASH|LOZENGE|PASTILLE|SUPP(OSITORY)?|PESSARY|ENEMA|BIJI|SACHET|PACK|AMPOULE|AMP|VIAL|EXTEMP)\b/gi;
+const FORM_WORDS = /\b(TAB(LET)?S?|CAP(SULE)?S?|INJ(ECTION)?|SYRUP|ELIXIR|LIQUID|MIXTURE|SOLUTION|SUSPENSION|CREAM|OINT(MENT)?|GEL|PASTE|LOTION|SHAMPOO|DROPS?|PATCH|THROAT\s*SPRAY|NASAL\s*SPRAY|SPRAYS?|SEMBURAN|MIST|AEROSOL|GARGLE|MOUTHWASH|MOUTH\s*WASH|LOZENGE|PASTILLE|SUPP(OSITORY)?|PESSARY|ENEMA|BIJI|KAPSUL|SACHET|PACK|AMPOULE|AMP|VIAL|EXTEMP|ORAL|TOPICAL|BP)\b/gi;
 
 /**
  * Normalizes drug name by stripping brand names in parens, strengths, dosage form terms
@@ -53,7 +81,7 @@ export function normalizeDrugName(name: string): string {
   if (!name) return '';
   return name
     .replace(/\([^)]*\)/g, ' ')                                  // Drop brand names in parens
-    .replace(/\d+([.,]\d+)?\s*(MG|G|ML|MCG|%|MMOL|IU|UNIT)\b/gi, ' ') // Drop strength
+    .replace(/\d+([.,]\d+)?\s*(MG|G|GM|GRAMS?|ML|MCG|UG|%|MMOL|IU|UNIT)\b/gi, ' ') // Drop strength
     .replace(FORM_WORDS, ' ')                                     // Drop dosage forms
     .replace(/[^A-Za-z\s]/g, ' ')
     .replace(/\s+/g, ' ')
@@ -62,42 +90,45 @@ export function normalizeDrugName(name: string): string {
 }
 
 /**
- * Extracts strength from drug name e.g. "AZITHROMYCIN 250MG TAB" -> 250 mg
+ * Extracts single-unit strength in mg from drug name or formulation text
+ * e.g. "DEXLANSOPRAZOLE 60MG CAP" -> 60, "Capsule 30 mg" -> 30, "0.5 g" -> 500
+ * Ignores concentration ratios like "15mg/5ml".
  */
-export function extractUnitStrengthMg(drugName: string): number | null {
-  const nameOutsideParens = drugName.replace(/\([^)]*\)/g, ' ');
-  const m = nameOutsideParens.match(/(\d[\d.,]*)\s*(MG|MCG|G|GRAM)\b/i);
+export function extractUnitStrengthMg(text: string): number | null {
+  if (!text) return null;
+  const cleaned = text.replace(/\([^)]*\)/g, ' ');
+  const m = cleaned.match(/(\d[\d.,]*)\s*(MG|MCG|UG|GRAMS|GRAM|GM|G)\b(?!\s*\/\s*\d)/i);
   if (!m) return null;
   const value = parseFloat(m[1].replace(/,/g, ''));
   const unit = m[2].toUpperCase();
-  return UNIT_TO_MG[unit] !== undefined ? value * UNIT_TO_MG[unit] : null;
+  return UNIT_TO_MG[unit] !== undefined ? Number((value * UNIT_TO_MG[unit]).toFixed(4)) : null;
 }
 
 /**
  * Computes total prescribed dose in mg
  */
 export function computeDoseMg(doseValue: number, doseUnit: string, drugName: string): number | null {
-  const unit = (doseUnit || '').toUpperCase();
+  const unit = canonicalizeDoseUnit(doseUnit);
   if (COUNTABLE_UNITS.has(unit)) {
     const perUnitMg = extractUnitStrengthMg(drugName);
-    return perUnitMg !== null ? doseValue * perUnitMg : null;
+    return perUnitMg !== null ? Number((doseValue * perUnitMg).toFixed(4)) : null;
   }
   if (UNIT_TO_MG[unit] !== undefined) {
-    return doseValue * UNIT_TO_MG[unit];
+    return Number((doseValue * UNIT_TO_MG[unit]).toFixed(4));
   }
   return null;
 }
 
 const COUNTABLE_DISPENSE_UNITS = new Set([
-  'BIJI', 'TAB', 'TABLET', 'TABLETS', 'KAPSUL', 'CAPSULE', 'CAPSULES',
+  'BIJI', 'TAB', 'TABLET', 'TABLETS', 'KAPSUL', 'CAP', 'CAPS', 'CAPSULE', 'CAPSULES',
   'SACHET', 'SACHETS', 'PATCH', 'PATCHES',
 ]);
 
-const CONTAINER_OR_TOPICAL_KEYWORDS = /\b(GEL|CREAM|OINTMENT|PASTE|SYRUP|ELIXIR|SOLUTION|SUSPENSION|INJ|INJECTION|VIAL|AMP|AMPOULE|KIT|SPRAY|DROPS|INHALER|PUFF|PEN|TUBE|BOTTLE)\b/i;
+const CONTAINER_OR_TOPICAL_KEYWORDS = /\b(GEL|CREAM|OINTMENT|PASTE|SYRUP|ELIXIR|SOLUTION|SUSPENSION|INJ|INJECTION|VIAL|AMP|AMPOULE|KIT|SPRAY|DROPS|INHALER|PUFF|PEN|TUBE|BOTTLE|GARGLE|MOUTHWASH)\b/i;
 
 const DOSAGE_FORM_GROUPS: { group: string; pattern: RegExp }[] = [
   { group: 'GARGLE', pattern: /\b(GARGLE|MOUTHWASH|MOUTH\s*WASH|ORAL\s*RINSE)\b/i },
-  { group: 'SPRAY', pattern: /\b(SPRAY|SEMBURAN|MIST|AEROSOL)\b/i },
+  { group: 'SPRAY', pattern: /\b(THROAT\s*SPRAY|NASAL\s*SPRAY|SPRAYS?|SEMBURAN|MIST|AEROSOL)\b/i },
   { group: 'LOZENGE', pattern: /\b(LOZENGE|PASTILLE|TROCHE)\b/i },
   { group: 'DROPS', pattern: /\b(EYE\s*DROPS?|EAR\s*DROPS?|NASAL\s*DROPS?|DROPS?)\b/i },
   { group: 'SUPP', pattern: /\b(SUPP|SUPPOSITORY|PESSARY|ENEMA)\b/i },
@@ -105,12 +136,15 @@ const DOSAGE_FORM_GROUPS: { group: string; pattern: RegExp }[] = [
   { group: 'TOPICAL', pattern: /\b(GEL|CREAM|OINT|OINTMENT|PASTE|LOTION|SHAMPOO)\b/i },
   { group: 'INHALER', pattern: /\b(INHALER|PUFF|TURBUHALER|ACCUHALER|MDI|EVOHALER|NEB|NEBULISER|RESPULES?)\b/i },
   { group: 'LIQUID', pattern: /\b(SYRUP|ELIXIR|SOLUTION|SUSPENSION|LIQUID|KIT|RINSE|MIXTURE|EMULSION|EXTEMP)\b/i },
-  { group: 'ORAL_SOLID', pattern: /\b(TAB|TABLET|CAP|CAPSULE|BIJI|KAPSUL|SACHET|GRANULE|POWDER)\b/i },
+  { group: 'CAP', pattern: /\b(CAPS?|CAPSULES?|KAPSUL)\b/i },
+  { group: 'TAB', pattern: /\b(TABS?|TABLETS?)\b/i },
+  { group: 'ORAL_SOLID', pattern: /\b(BIJI|SACHET|GRANULE|POWDER)\b/i },
 ];
 
-function detectFormGroup(drugName: string): string | null {
+export function detectFormGroup(text: string): string | null {
+  if (!text) return null;
   for (const entry of DOSAGE_FORM_GROUPS) {
-    if (entry.pattern.test(drugName)) return entry.group;
+    if (entry.pattern.test(text)) return entry.group;
   }
   return null;
 }
@@ -325,53 +359,220 @@ export function splitPrescriptionBlocks(rawText: string): string[] {
   return finalBlocks.length > 0 ? finalBlocks : [normalized];
 }
 
+function isMassUnit(canonicalUnit: string): boolean {
+  return canonicalUnit === 'KG' || canonicalUnit === 'G' || canonicalUnit === 'MG' || canonicalUnit === 'MCG';
+}
+
+function areUnitsCompatible(
+  medCanonicalUnit: string,
+  refCanonicalUnit: string,
+  hasUnitStrength: boolean,
+  formGroup: string | null
+): boolean {
+  if (!medCanonicalUnit || !refCanonicalUnit) return true;
+  if (medCanonicalUnit === refCanonicalUnit) return true;
+  if (isMassUnit(medCanonicalUnit) && isMassUnit(refCanonicalUnit)) return true;
+  // Allow SPRAY/PUFF equivalence only for spray formulations
+  if (
+    formGroup === 'SPRAY' &&
+    (medCanonicalUnit === 'SPRAY' || medCanonicalUnit === 'PUFF') &&
+    (refCanonicalUnit === 'SPRAY' || refCanonicalUnit === 'PUFF')
+  ) {
+    return true;
+  }
+  // Allow oral solid count (TAB/CAP/BIJI) vs mass unit (MG/G/MCG) when unit strength is known
+  if (
+    (medCanonicalUnit === 'TAB' || medCanonicalUnit === 'CAP') &&
+    isMassUnit(refCanonicalUnit) &&
+    hasUnitStrength
+  ) {
+    return true;
+  }
+  if (
+    (refCanonicalUnit === 'TAB' || refCanonicalUnit === 'CAP') &&
+    isMassUnit(medCanonicalUnit) &&
+    hasUnitStrength
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function nameOverlapScore(targetRaw: string, candidateRaw: string): number {
+  const norm = normalizeDrugName(targetRaw);
+  const refNorm = normalizeDrugName(candidateRaw);
+  if (!norm || !refNorm) {
+    const a = targetRaw.trim().toUpperCase();
+    const b = candidateRaw.trim().toUpperCase();
+    return a && b && a === b ? 1.0 : 0;
+  }
+  if (norm === refNorm) return 1.0;
+
+  const tokens = norm.split(' ').filter((t) => t.length >= 2);
+  const refTokens = refNorm.split(' ').filter((t) => t.length >= 2);
+  if (tokens.length === 0 || refTokens.length === 0) return 0;
+
+  const overlap = tokens.filter((t) => refTokens.includes(t)).length;
+  return overlap / Math.max(tokens.length, refTokens.length);
+}
+
+export interface StrictMatchResolution {
+  match: FormularyReference | null;
+  candidates: FormularyReference[];
+  mismatchReason: string | null;
+}
+
+function describeCandidateOption(ref: FormularyReference): string {
+  const parts: string[] = [];
+  if (ref.formulation) parts.push(ref.formulation);
+  const unit = canonicalizeDoseUnit(ref.doseUnit);
+  if (unit) parts.push(`(${unit})`);
+  return parts.join(' ') || ref.drugName;
+}
+
 /**
- * Fuzzy matches prescribed drug name against FormularyReference database
+ * Strictly matches a prescribed item against FormularyReference by:
+ * 1. Generic Name OR Brand Name
+ * 2. Formulation group (e.g. GARGLE vs SPRAY, CAP vs TAB)
+ * 3. Dose unit compatibility (e.g. ML vs SPRAY, G vs GRAM)
+ * 4. Strength (e.g. Capsule 30 mg vs Capsule 60 mg)
  */
-export function findFormularyMatch(drugName: string, formulary: FormularyReference[]): FormularyReference | null {
-  const norm = normalizeDrugName(drugName);
-  if (!norm) return null;
-
-  const tokens = norm.split(' ').filter(t => t.length > 2);
-  if (tokens.length === 0) return null;
-
-  const targetForm = detectFormGroup(drugName);
+export function resolveFormularyMatch(
+  drugName: string,
+  medDoseUnit: string,
+  formulary: FormularyReference[]
+): StrictMatchResolution {
+  const rawUpperUnit = (medDoseUnit || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const medCanonicalUnit = canonicalizeDoseUnit(medDoseUnit);
+  const explicitFormFromName = detectFormGroup(drugName);
+  const formFromUnit =
+    rawUpperUnit === 'BIJI'
+      ? 'ORAL_SOLID'
+      : medCanonicalUnit === 'SPRAY'
+      ? 'SPRAY'
+      : medCanonicalUnit === 'CAP'
+      ? 'CAP'
+      : medCanonicalUnit === 'TAB'
+      ? 'TAB'
+      : null;
+  const targetForm = explicitFormFromName || formFromUnit;
   const targetStrength = extractUnitStrengthMg(drugName);
 
-  let best: FormularyReference | null = null;
-  let bestScore = 0;
-
+  // Step 1: Collect candidate rows matching either Generic Name or Brand Name
+  const scoredCandidates: { ref: FormularyReference; score: number }[] = [];
   for (const ref of formulary) {
-    const refNorm = ref.normalizedName || normalizeDrugName(ref.drugName);
-    const refForm = detectFormGroup(`${ref.drugName} ${ref.formulation || ''}`);
-    const refStrength = extractUnitStrengthMg(ref.drugName);
-
-    let score = 0;
-    if (refNorm === norm) {
-      score = 1.0;
-    } else {
-      const refTokens = refNorm.split(' ').filter(t => t.length > 2);
-      const overlap = tokens.filter(t => refTokens.includes(t)).length;
-      score = overlap / Math.max(tokens.length, refTokens.length);
-    }
-
-    if (score < 0.65) continue;
-
-    // Strong tie-breaker for matching formulation (e.g. Gargle vs Spray, Inj vs Tab) and strength
-    if (targetForm && refForm) {
-      score += targetForm === refForm ? 0.25 : -0.25;
-    }
-    if (targetStrength !== null && refStrength !== null && Math.abs(targetStrength - refStrength) < 0.01) {
-      score += 0.05;
-    }
-
-    if (score > bestScore) {
-      bestScore = score;
-      best = ref;
+    const genericScore = nameOverlapScore(drugName, ref.drugName);
+    const brandScore = ref.brandName ? nameOverlapScore(drugName, ref.brandName) : 0;
+    // Also check if prescription text contains the full brand name verbatim (e.g. "BONJELA")
+    const brandVerbatim =
+      ref.brandName &&
+      ref.brandName.trim().length >= 3 &&
+      new RegExp(`\\b${ref.brandName.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(
+        drugName
+      )
+        ? 0.95
+        : 0;
+    const baseScore = Math.max(genericScore, brandScore, brandVerbatim);
+    if (baseScore >= 0.65) {
+      scoredCandidates.push({ ref, score: baseScore });
     }
   }
 
-  return best;
+  if (scoredCandidates.length === 0) {
+    return { match: null, candidates: [], mismatchReason: null };
+  }
+
+  scoredCandidates.sort((a, b) => b.score - a.score);
+  const candidates = scoredCandidates.map((c) => c.ref);
+
+  // Step 2: Strict filter by formulation group, unit compatibility, and strength
+  let pool = scoredCandidates.map((c) => c.ref);
+
+  // 2a) Formulation filter (if prescription specifies a formulation group)
+  if (targetForm) {
+    const hasExplicitFormCandidates = pool.some(
+      (ref) => Boolean(ref.formGroup || detectFormGroup(`${ref.formulation || ''} ${ref.drugName}`))
+    );
+    if (hasExplicitFormCandidates) {
+      const formMatched = pool.filter((ref) => {
+        const refForm = ref.formGroup || detectFormGroup(`${ref.formulation || ''} ${ref.drugName}`);
+        if (!refForm) return false;
+        if (targetForm === 'ORAL_SOLID') {
+          return refForm === 'TAB' || refForm === 'CAP' || refForm === 'ORAL_SOLID';
+        }
+        return refForm === targetForm;
+      });
+      if (formMatched.length === 0) {
+        // Fallback check: if prescription didn't name form explicitly (only inferred from generic BIJI/TAB),
+        // don't drop compatible single-unit oral forms with exact strength
+        const avail = Array.from(new Set(candidates.map(describeCandidateOption))).join(', ');
+        return {
+          match: null,
+          candidates,
+          mismatchReason: `Formulation mismatch: prescribed '${shortenDrugDisplayName(drugName)}' (${targetForm}${medCanonicalUnit ? `, ${medCanonicalUnit}` : ''}) does not match formulary options (${avail}).`,
+        };
+      }
+      pool = formMatched;
+    }
+  }
+
+  // 2b) Unit compatibility filter (separates ML vs SPRAY, G vs ML, etc.)
+  if (medCanonicalUnit) {
+    const unitMatched = pool.filter((ref) => {
+      const refUnit = canonicalizeDoseUnit(ref.doseUnit);
+      const refForm = ref.formGroup || detectFormGroup(`${ref.formulation || ''} ${ref.drugName}`);
+      const refStr = ref.strengthMg ?? extractUnitStrengthMg(`${ref.formulation || ''} ${ref.drugName}`);
+      const hasStrength = targetStrength !== null || (refStr !== null && refStr !== undefined);
+      if (rawUpperUnit === 'BIJI' && (refUnit === 'TAB' || refUnit === 'CAP')) {
+        return true;
+      }
+      return areUnitsCompatible(medCanonicalUnit, refUnit, hasStrength, refForm || targetForm);
+    });
+
+    if (unitMatched.length === 0) {
+      const avail = Array.from(new Set(candidates.map(describeCandidateOption))).join(', ');
+      return {
+        match: null,
+        candidates,
+        mismatchReason: `Unit mismatch: prescribed in ${medCanonicalUnit} does not match formulary unit (${avail}).`,
+      };
+    }
+    pool = unitMatched;
+  }
+
+  // 2c) Strength filter (separates Dexlansoprazole Cap 30 mg vs Cap 60 mg)
+  if (targetStrength !== null) {
+    const hasStrengthCandidates = pool.some((ref) => {
+      const s = ref.strengthMg ?? extractUnitStrengthMg(`${ref.formulation || ''} ${ref.drugName}`);
+      return s !== null && s !== undefined;
+    });
+    if (hasStrengthCandidates) {
+      const strengthMatched = pool.filter((ref) => {
+        const refStr = ref.strengthMg ?? extractUnitStrengthMg(`${ref.formulation || ''} ${ref.drugName}`);
+        if (refStr === null || refStr === undefined) return false;
+        return Math.abs(refStr - targetStrength) <= Math.max(0.1, targetStrength * 0.02);
+      });
+
+      if (strengthMatched.length === 0) {
+        const avail = Array.from(new Set(candidates.map(describeCandidateOption))).join(', ');
+        return {
+          match: null,
+          candidates,
+          mismatchReason: `Strength mismatch: prescribed ${formatDoseNumber(targetStrength)} mg does not match formulary strength (${avail}).`,
+        };
+      }
+      pool = strengthMatched;
+    }
+  }
+
+  return { match: pool[0] || null, candidates, mismatchReason: null };
+}
+
+/**
+ * Convenience wrapper returning only the strict match (or null)
+ */
+export function findFormularyMatch(drugName: string, formulary: FormularyReference[], doseUnit = ''): FormularyReference | null {
+  return resolveFormularyMatch(drugName, doseUnit, formulary).match;
 }
 
 const ORAL_SOLID_DOSE_UNITS = new Set([
@@ -496,11 +697,32 @@ export function screenMedicationItem(
     });
   }
 
-  const matchedRef = findFormularyMatch(med.drugName, formulary);
+  const matchResolution = resolveFormularyMatch(med.drugName, med.doseUnit, formulary);
+  const matchedRef = matchResolution.match;
   const rawClass = matchedRef?.drugClass;
   const drugClass: DrugClassTag | null =
     rawClass === 'Extemp' || rawClass === 'Floorstock' ? rawClass : null;
   const commonDoseSummary = formatFormularyCommonDose(matchedRef);
+
+  if (!matchedRef && matchResolution.mismatchReason) {
+    const jenis = 'Unmatched Formulation / Strength';
+    if (!isExcepted(med.drugName, jenis)) {
+      const availOptions = Array.from(
+        new Set(matchResolution.candidates.map(describeCandidateOption))
+      ).join(', ');
+      findings.push({
+        outcome: 'UNABLE_TO_INTERPRET',
+        jenisKesalahan: jenis,
+        keterangan: matchResolution.mismatchReason,
+        details: [{
+          field: 'uninterpretable',
+          prescribedValue: `${shortenDrugDisplayName(med.drugName)} (${med.doseValue} ${med.doseUnit})`,
+          referenceValue: availOptions || 'Check hctm formulary',
+          rationale: `Strict matching refused to compare against an incompatible formulation, unit, or strength. Available formulary entries: ${availOptions}.`,
+        }],
+      });
+    }
+  }
 
   if (matchedRef) {
     // --- Special Highlight Check (Blue Extemp [syrup] & Red Floorstock only; ignores CDR & DDA) ---
@@ -524,7 +746,8 @@ export function screenMedicationItem(
     }
 
     // Matched Formulary entry exists! Check Single Dose, Daily Total (dose × frequency), Allowed Freqs, Max Duration
-    const refUnit = (matchedRef.doseUnit || 'MG').toUpperCase();
+    const refUnit = canonicalizeDoseUnit(matchedRef.doseUnit || 'MG') || 'MG';
+    const medUnit = canonicalizeDoseUnit(med.doseUnit);
     const effectiveFreqTimes = med.freqTimes > 0 ? med.freqTimes : 1;
 
     // Convert prescribed single dose into the formulary's unit when compatible
@@ -534,13 +757,21 @@ export function screenMedicationItem(
     if (UNIT_TO_MG[refUnit] !== undefined) {
       if (med.doseMg !== null) {
         singleDoseComparable = med.doseMg / UNIT_TO_MG[refUnit];
+      } else if (
+        (medUnit === 'TAB' || medUnit === 'CAP') &&
+        matchedRef.strengthMg &&
+        matchedRef.strengthMg > 0
+      ) {
+        singleDoseComparable = (med.doseValue * matchedRef.strengthMg) / UNIT_TO_MG[refUnit];
       }
     } else if (
-      COUNTABLE_UNITS.has(refUnit) &&
-      COUNTABLE_UNITS.has(med.doseUnit.toUpperCase())
+      areUnitsCompatible(
+        medUnit,
+        refUnit,
+        Boolean(matchedRef.strengthMg),
+        matchedRef.formGroup || detectFormGroup(`${matchedRef.formulation || ''} ${matchedRef.drugName}`)
+      )
     ) {
-      singleDoseComparable = med.doseValue;
-    } else if (refUnit === med.doseUnit.toUpperCase()) {
       singleDoseComparable = med.doseValue;
     }
 

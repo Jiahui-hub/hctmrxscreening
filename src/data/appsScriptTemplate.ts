@@ -230,6 +230,35 @@ function readTabAsObjects_(ss, requestedName, includeRowColors) {
 
   const backgrounds = includeRowColors ? range.getBackgrounds() : null;
 
+  // Expand native Google Sheets merged cell ranges so vertically/horizontally merged
+  // Generic Name, Brand Name, and shared values appear on every row inside the merge
+  const startRow = range.getRow();
+  const startCol = range.getColumn();
+  if (typeof range.getMergedRanges === 'function') {
+    const mergedRanges = range.getMergedRanges();
+    for (var mr = 0; mr < mergedRanges.length; mr++) {
+      var mRange = mergedRanges[mr];
+      var mTopRow = mRange.getRow() - startRow;
+      var mLeftCol = mRange.getColumn() - startCol;
+      var mRows = mRange.getNumRows();
+      var mCols = mRange.getNumColumns();
+      if (mTopRow < 0 || mLeftCol < 0 || mTopRow >= displayValues.length) continue;
+      var topDisplayVal = displayValues[mTopRow][mLeftCol];
+      var topRawVal = rawValues[mTopRow][mLeftCol];
+      for (var dr = 0; dr < mRows; dr++) {
+        var tr = mTopRow + dr;
+        if (tr >= displayValues.length) break;
+        for (var dc = 0; dc < mCols; dc++) {
+          var tc = mLeftCol + dc;
+          if (tc >= displayValues[tr].length) break;
+          if (dr === 0 && dc === 0) continue;
+          displayValues[tr][tc] = topDisplayVal;
+          rawValues[tr][tc] = topRawVal;
+        }
+      }
+    }
+  }
+
   const rawHeaders = displayValues[0];
   const headers = [];
   for (var c = 0; c < rawHeaders.length; c++) {

@@ -11,7 +11,12 @@ import {
   ScreeningOutcomeType,
   SheetConnectionConfig,
 } from '../types';
-import { normalizeDrugName } from './screeningEngine';
+import {
+  canonicalizeDoseUnit,
+  detectFormGroup,
+  extractUnitStrengthMg,
+  normalizeDrugName,
+} from './screeningEngine';
 
 const STORAGE_KEY = 'medscreen_sheet_connection_v2';
 const LEGACY_STORAGE_KEY = 'medscreen_sheet_connection_v1';
@@ -27,6 +32,7 @@ export const LOCKED_SHEET_URL: string = (
 
 export const EMPTY_FORMULARY_MAPPING: FormularyColumnMapping = {
   drugName: '',
+  brandName: '',
   formulation: '',
   minDose: '',
   maxDose: '',
@@ -282,6 +288,16 @@ export function autoDetectFormularyMapping(
       /(admin|amin|minute|duration|days?|tempoh|supply|age|weight|unit)/i
     );
 
+  const exactBrandName = exactFind([
+    'Brand_Name',
+    'brand name',
+    'brand',
+    'nama jenama',
+    'jenama',
+    'trade name',
+    'product name',
+  ]);
+
   const exactFormulation = exactFind([
     'Formulation',
     'formulations',
@@ -297,9 +313,17 @@ export function autoDetectFormularyMapping(
   return {
     drugName: findBestHeader(
       headers,
-      ['drug_name', 'drug name', 'drug', 'medication', 'nama ubat', 'generic name', 'item', 'ubat'],
+      ['generic name', 'generic_name', 'generic', 'drug_name', 'drug name', 'drug', 'medication', 'nama ubat', 'item', 'ubat'],
       existing.drugName
     ),
+    brandName:
+      exactBrandName ||
+      findBestHeader(
+        headers,
+        ['brand_name', 'brand name', 'brand', 'nama jenama', 'jenama', 'trade name', 'product name'],
+        existing.brandName,
+        /(error|wrong|note|remark)/i
+      ),
     formulation:
       exactFormulation ||
       findBestHeader(
@@ -789,18 +813,13 @@ function parseDoseBounds(
   hasDailyHint: boolean;
   hasSingleHint: boolean;
 } {
-  // Choose base unit: explicit column first, else infer from max/min/maxDaily cells, else MG
-  let baseUnit = (explicitUnit || '').trim().toUpperCase();
-  if (baseUnit === 'GM' || baseUnit === 'GRAM' || baseUnit === 'GRAMS') baseUnit = 'G';
-  if (baseUnit === 'UG') baseUnit = 'MCG';
+  // Choose base unit: explicit column first (canonicalized: Gram/gm->G, ml->ML, sprays/semburan->SPRAY), else infer from cells, else MG
+  let baseUnit = canonicalizeDoseUnit(explicitUnit || '');
   if (!baseUnit) {
     const probe = [maxRaw, minRaw, maxDailyRaw].join(' ');
-    const m = probe.match(/\d+(?:\.\d+)?\s*(KG|GRAMS|GRAM|GM|G|MG|MCG|UG|ML|IU|UNIT|TAB|CAP|BIJI)\b/i);
+    const m = probe.match(/\d+(?:\.\d+)?\s*(KG|GRAMS|GRAM|GM|G|MG|MCG|UG|MLS?|SPRAYS?|SEMBURAN|PUFFS?|IU|UNITS?|TABS?|CAPS?|BIJI|KAPSUL)\b/i);
     if (m) {
-      let u = m[1].toUpperCase();
-      if (u === 'GM' || u === 'GRAM' || u === 'GRAMS') u = 'G';
-      if (u === 'UG') u = 'MCG';
-      baseUnit = u;
+      baseUnit = canonicalizeDoseUnit(m[1]);
     } else {
       baseUnit = 'MG';
     }
@@ -848,13 +867,12 @@ function parseDoseBounds(
 
 export function splitFormulations(raw: string): string[] {
   if (!raw || !raw.trim()) return [];
-  const protectedText = raw
+  // Only split on explicit list separators (newlines, semicolons, pipes) so single
+  // formulation labels like "Capsule 30 mg", "Throat Spray", or "Eye/Ear Drops" stay intact.
+  const parts = raw
     .trim()
-    .replace(/\b(eye|ear|nasal|oral|topical)\s*\/\s*(eye|ear|nasal|oral|topical)\b/gi, '$1__SLASH__$2');
-
-  const parts = protectedText
-    .split(/\s*(?:\r?\n|,|;|\||&|\band\b|\s+\/\s+|\/)\s*/i)
-    .map((p) => p.replace(/__SLASH__/g, '/').replace(/^[-•*\d.)\s]+/, '').trim())
+    .split(/\s*(?:\r?\n|;|\|)\s*/)
+    .map((p) => p.replace(/^[-•*]\s+/, '').trim())
     .filter(Boolean);
 
   const seen = new Set<string>();
@@ -877,27 +895,42 @@ export function mapRowsToFormulary(
   const maxHeaderIsDaily = isDailyDoseHeader(mapping.maxDose);
   const minHeaderIsDaily = isDailyDoseHeader(mapping.minDose);
   let lastDrugName = '';
+  let lastBrandName = '';
 
   rows.forEach((row, index) => {
     const rawDrugName = getCell(row, mapping.drugName);
+    const rawBrandName = getCell(row, mapping.brandName);
     const formulationRaw = getCell(row, mapping.formulation);
     const minRaw = getCell(row, mapping.minDose);
     const maxRaw = getCell(row, mapping.maxDose);
     const maxDailyRaw = getCell(row, mapping.maxDailyDose);
     const freqsRaw = getCell(row, mapping.allowedFrequencies);
 
-    // Handle merged/grouped generic name cells in Google Sheets:
-    // carry forward lastDrugName when drugName is blank but formulation or dosing fields exist
+    // Handle vertically merged Generic Name and Brand Name cells even before Code.gs is redeployed:
+    // carry forward lastDrugName & lastBrandName when blank but formulation or dosing fields exist
     let drugName = rawDrugName;
+    let brandName = rawBrandName;
+    const hasSubRowData = Boolean(formulationRaw || minRaw || maxRaw || maxDailyRaw || freqsRaw);
+
     if (!drugName) {
-      const hasSubRowData = Boolean(formulationRaw || minRaw || maxRaw || maxDailyRaw || freqsRaw);
       if (hasSubRowData && lastDrugName) {
         drugName = lastDrugName;
+        if (!brandName && lastBrandName) {
+          brandName = lastBrandName;
+        }
       } else {
         return;
       }
     } else {
+      const isNewGeneric = drugName.trim().toLowerCase() !== lastDrugName.trim().toLowerCase();
       lastDrugName = drugName;
+      if (brandName) {
+        lastBrandName = brandName;
+      } else if (isNewGeneric) {
+        lastBrandName = '';
+      } else if (hasSubRowData && lastBrandName) {
+        brandName = lastBrandName;
+      }
     }
 
     const explicitUnit = getCell(row, mapping.doseUnit);
@@ -965,10 +998,17 @@ export function mapRowsToFormulary(
     const normalizedName = normalizeDrugName(drugName) || drugName.toUpperCase();
 
     formEntries.forEach((formLabel, fIdx) => {
+      const formGroup = detectFormGroup(`${formLabel} ${drugName}`);
+      const strengthMg =
+        extractUnitStrengthMg(formLabel) ?? extractUnitStrengthMg(drugName);
+
       results.push({
         id: formEntries.length > 1 ? `gs-ref-${index + 1}-${fIdx + 1}` : `gs-ref-${index + 1}`,
         drugName,
+        brandName: brandName || undefined,
         formulation: formLabel || undefined,
+        formGroup,
+        strengthMg,
         normalizedName,
         minDose: parsedBounds.minDose,
         maxDose: parsedBounds.maxDose,
